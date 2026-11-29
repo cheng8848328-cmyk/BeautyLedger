@@ -1,0 +1,78 @@
+[
+  {
+    "id": "joo-chiat",
+    "name": "Joo Chiat",
+    "employees": [
+      {
+        "id": "jc-01",
+        "name": "演示员工 JC-01",
+        "months": {
+          "2026-02": {"days": {"1": {"cents": 6400, "people": 1}, "28": {"cents": 2800, "people": 1, "notes": "平年 2 月月末演示记录"}}},
+          "2026-11": {
+            "days": {
+              "1": {"cents": 12050, "people": 2, "notes": "JC-01 合成服务记录"},
+              "7": {"off": true},
+              "12": {"cents": 8000, "people": 1, "duration": "待辨认", "notes": "另有独立充值"},
+              "15": {"cents": 0, "people": 0},
+              "30": {"cents": 4025, "people": 1, "notes": "11 月月末演示记录"}
+            },
+            "topups": [{"day": 12, "cents": 25000, "original": "$250.00"}],
+            "issues": [{"day": 12, "id": "JC-01-U1", "title": "工作时长待辨认", "detail": "演示原表第 1 页 · 第 13 行 · c8\n\n合成演示问题：此日工作时长待辨认。"}]
+          },
+          "2026-12": {"days": {"3": {"cents": 7500, "people": 1}, "31": {"cents": 9025, "people": 2, "notes": "12 月月末演示记录"}}},
+          "2028-02": {"days": {"2": {"off": true}, "29": {"cents": 12950, "people": 2, "notes": "闰日演示记录"}}}
+        }
+      },
+      {
+        "id": "jc-02",
+        "name": "演示员工 JC-02",
+        "months": {
+          "2026-11": {"days": {"3": {"cents": 6750, "people": 1, "notes": "JC-02 合成服务记录"}, "18": {"off": true}}}
+        }
+      }
+    ]
+  },
+  {
+    "id": "jalan-sultan",
+    "name": "Jalan Sultan",
+    "employees": [
+      {
+        "id": "js-01",
+        "name": "演示员工 JS-01",
+        "months": {
+          "2026-11": {
+            "days": {"4": {"cents": 13825, "people": 3, "duration": "3 小时", "appointments": "1", "notes": "JS-01 合成服务记录"}, "11": {"off": true}},
+            "topups": [{"day": 4, "cents": 18000, "original": "$180.00"}]
+          }
+        }
+      },
+      {
+        "id": "js-02",
+        "name": "演示员工 JS-02",
+        "months": {
+          "2026-11": {"days": {"9": {"cents": 9450, "people": 2, "extra_time": "30 分钟", "notes": "JS-02 合成服务记录"}, "23": {"off": true}}}
+        }
+      }
+    ]
+  },
+  {
+    "id": "crawford-lane",
+    "name": "Crawford Lane",
+    "employees": [
+      {
+        "id": "cl-01",
+        "name": "演示员工 CL-01",
+        "months": {
+          "2026-11": {"days": {"5": {"cents": 11275, "people": 2, "notes": "CL-01 合成服务记录"}, "21": {"off": true}}}
+        }
+      },
+      {
+        "id": "cl-02",
+        "name": "演示员工 CL-02",
+        "months": {
+          "2026-11": {"days": {"6": {"cents": 8350, "people": 1, "notes": "CL-02 合成服务记录"}, "16": {"off": true}}}
+        }
+      }
+    ]
+  }
+]

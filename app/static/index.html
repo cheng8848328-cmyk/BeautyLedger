@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>BeautyLedger · TEST_ONLY</title>
+  <link rel="stylesheet" href="/assets/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="frame topbar-inner">
+      <div class="navigation" id="navigation">
+        <div class="brand">
+          <button id="menu-button" class="brand-mark" type="button" hidden aria-label="导航菜单" aria-controls="site-menu" aria-expanded="false">
+            <span></span><span></span><span></span>
+          </button>
+          BeautyLedger
+        </div>
+        <nav class="site-menu" id="site-menu" aria-label="BeautyLedger 导航" hidden>
+          <ul id="store-nav"></ul>
+          <div class="nav-section" id="management-nav" hidden>
+            <a class="local-link" id="management-link" href="#management">老板管理后台</a>
+          </div>
+          <div class="nav-section" id="employee-nav-section" hidden>
+            <p class="muted" id="employee-nav-heading"></p>
+            <ul id="employee-nav"></ul>
+          </div>
+        </nav>
+      </div>
+      <div class="account-bar">
+        <span class="environment">TEST_ONLY · 合成数据</span>
+        <button id="logout-button" class="local-link logout-button" type="button" hidden>退出</button>
+      </div>
+    </div>
+  </header>
+  <div class="frame">
+    <p id="load-message" class="load-message" role="status">正在连接本地服务…</p>
+    <main id="login-page" hidden>
+      <div class="title-band"><h1>测试登录</h1></div>
+      <form id="login-form" class="panel login-form" method="post" action="/api/auth/login">
+        <p class="identity">使用合成测试账号 employee、manager 或 owner。</p>
+        <label>账号<input id="username" name="username" autocomplete="username" required maxlength="48"></label>
+        <label>测试密码<input id="password" name="password" type="password" autocomplete="current-password" required maxlength="128"></label>
+        <button class="login-submit" type="submit">登录</button>
+        <p id="login-error" role="alert" hidden></p>
+      </form>
+    </main>
+    <noscript><p class="load-message">请使用启用 JavaScript 的 Edge 或 Chrome 打开本页。</p></noscript>
+    <main id="directory-page" hidden>
+      <div class="title-band">
+        <div>
+          <h1 id="directory-heading" tabindex="-1"></h1>
+          <p class="identity" id="directory-description"></p>
+        </div>
+      </div>
+      <div class="review demo-notice" id="management-notice" hidden>
+        <p>此页按 TEST_ONLY 权限展示三家合成门店。</p>
+      </div>
+      <div class="summary directory" id="directory-cards"></div>
+    </main>
+    <main id="ledger" hidden>
+      <div class="title-band">
+        <div>
+          <h1 id="ledger-heading" tabindex="-1">月度记工表</h1>
+          <dl class="identity" aria-label="记工表资料">
+            <div><dt>月份</dt><dd id="month"></dd></div>
+            <div><dt>门店</dt><dd><a class="local-link" id="store"></a></dd></div>
+            <div><dt>员工</dt><dd id="employee"></dd></div>
+          </dl>
+        </div>
+        <div class="period-controls">
+          <label>年份<select id="year-select"></select></label>
+          <label>月份<select id="month-select"></select></label>
+        </div>
+      </div>
+
+      <dl class="summary" aria-label="月度汇总">
+        <div class="metric primary">
+          <dt>月度普通服务业绩</dt>
+          <dd><span id="amount-total"></span><small id="amount-days"></small></dd>
+        </div>
+        <div class="metric">
+          <dt>每日实际人数累计</dt>
+          <dd id="people-total"></dd>
+        </div>
+        <div class="metric">
+          <dt>原表来源覆盖</dt>
+          <dd id="source-coverage"></dd>
+        </div>
+      </dl>
+
+      <p class="review demo-notice" id="empty-month" role="status" hidden>本月暂无数据。日历中的日期均为未记录。</p>
+
+      <div class="workspace">
+        <section class="panel ledger-panel" aria-labelledby="daily-heading">
+          <header class="panel-heading">
+            <h2 id="daily-heading">每日记录</h2>
+            <p id="daily-help">点选日期查看完整备注</p>
+          </header>
+          <div class="table-scroll" id="table-scroll" role="region" aria-labelledby="daily-heading" aria-describedby="daily-help" tabindex="0">
+            <table aria-label="每日记工记录">
+              <colgroup>
+                <col class="c-date"><col class="c-amount"><col class="c-short"><col class="c-hours">
+                <col class="c-short"><col class="c-short"><col class="c-status"><col>
+              </colgroup>
+              <thead>
+                <tr>
+                  <th scope="col">日期</th><th scope="col" class="align-right">普通业绩</th>
+                  <th scope="col" class="align-right">人数</th><th scope="col">工作时长</th>
+                  <th scope="col">预约</th><th scope="col">加钟</th><th scope="col">员工状态</th><th scope="col">备注</th>
+                </tr>
+              </thead>
+              <tbody id="days"></tbody>
+            </table>
+          </div>
+          <p class="legend">— 原表空白 · 0 明确零值 · OFF 休息或请假 · 待辨认 原表有笔迹 · 未记录 无原表记录</p>
+        </section>
+
+        <aside class="details" aria-label="详情和独立记录">
+          <section class="panel detail-panel day-panel" id="day-detail" aria-labelledby="day-heading">
+            <div class="detail-head">
+              <h2 id="day-heading">所选日期</h2>
+              <p class="detail-date" id="selected-date"></p>
+            </div>
+            <div aria-live="polite" aria-atomic="true">
+              <p class="pill alert" id="selected-status" hidden></p>
+              <p class="source" id="selected-source"></p>
+              <p class="note-label" id="selected-note-label">备注原文</p>
+              <p class="note" id="selected-note"></p>
+            </div>
+          </section>
+
+          <section class="panel detail-panel" aria-labelledby="topup-heading">
+            <div class="detail-head">
+              <h2 id="topup-heading">独立顾客充值</h2>
+              <span class="pill" id="topup-count"></span>
+            </div>
+            <ul class="entries" id="topups"></ul>
+            <p class="source">不计入月度普通服务业绩。</p>
+          </section>
+
+          <section class="panel detail-panel" aria-labelledby="issue-heading">
+            <div class="detail-head">
+              <h2 id="issue-heading">待核问题</h2>
+              <span class="pill alert" id="issue-count"></span>
+            </div>
+            <ul class="entries" id="issues"></ul>
+          </section>
+        </aside>
+      </div>
+    </main>
+  </div>
+
+  <script defer src="/assets/app.js"></script>
+</body>
+</html>
