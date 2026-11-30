@@ -2,6 +2,7 @@ from calendar import monthrange
 from collections.abc import Callable
 import json
 import logging
+import os
 from pathlib import Path
 from typing import Annotated
 from uuid import uuid4
@@ -16,6 +17,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .config import MODE, Settings
 from .auth import COOKIE_NAME, TestAccount, TestSessions
+from .work_db import MODE as WORK_MODE, DatabaseUnavailable, WorkSettings, work_transaction
 
 APP_DIR = Path(__file__).resolve().parent
 FIRST_YEAR, LAST_YEAR, DEFAULT_YEAR, DEFAULT_MONTH = 2024, 2032, 2026, 11
@@ -25,8 +27,11 @@ ERROR_CODES = {
     403: "FORBIDDEN",
     404: "NOT_FOUND",
     405: "METHOD_NOT_ALLOWED",
+    409: "CONFLICT",
     415: "UNSUPPORTED_MEDIA_TYPE",
     422: "INVALID_REQUEST",
+    429: "TOO_MANY_ATTEMPTS",
+    503: "DATABASE_UNAVAILABLE",
 }
 
 
@@ -37,15 +42,16 @@ class Login(BaseModel):
     password: Annotated[str, StringConstraints(min_length=1, max_length=128)]
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
-    settings = settings if settings is not None else Settings.from_environ()
-    stores = json.loads((APP_DIR / "fixtures" / "v2-ledgers.json").read_text(encoding="utf-8"))
-    stores_by_id = {store["id"]: store for store in stores}
-    sessions = TestSessions(settings.test_password, settings.session_seconds)
+def create_app(settings: Settings | WorkSettings | None = None) -> FastAPI:
+    if settings is None:
+        settings = (WorkSettings.from_environ() if os.environ.get("BL1_ENV") in {"work-development", "work-test"}
+                    else Settings.from_environ())
+    work = isinstance(settings, WorkSettings)
+    mode = WORK_MODE if work else MODE
 
     # Uvicorn's output handler also handles local HTTP diagnostics.
     logger = logging.getLogger("uvicorn.error").getChild("beautyledger.phase1")
-    app = FastAPI(title="BeautyLedger Phase 1 · TEST_ONLY", version="0.1.0",
+    app = FastAPI(title=f"BeautyLedger Phase 1 · {mode}", version="0.1.0",
                   docs_url=None, redoc_url=None, openapi_url=None)
     hosts = ["127.0.0.1", "localhost"]
     if settings.environment == "test":
@@ -57,7 +63,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                        headers: dict | None = None) -> JSONResponse:
         return JSONResponse(
             status_code=status,
-            content={"mode": MODE, "error": {"code": code, "request_id": request.state.request_id}},
+            content={"mode": mode, "error": {"code": code, "request_id": request.state.request_id}},
             headers=headers,
         )
 
@@ -65,10 +71,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def request_diagnostics(request: Request, call_next: Callable) -> Response:
         request.state.request_id = uuid4().hex
         try:
-            response = await call_next(request)
+            if work and str(request.base_url).rstrip("/") != settings.origin:
+                response = error_response(request, 400, "INVALID_REQUEST")
+            else:
+                response = await call_next(request)
+        except DatabaseUnavailable:
+            response = error_response(request, 503, "DATABASE_UNAVAILABLE")
         except Exception as error:
             logger.error("mode=%s request_id=%s error_type=%s",
-                         MODE, request.state.request_id, type(error).__name__)
+                         mode, request.state.request_id, type(error).__name__)
             response = error_response(request, 500, "INTERNAL_ERROR")
         response.headers["X-Request-ID"] = request.state.request_id
         response.headers["Cache-Control"] = "no-store"
@@ -80,7 +91,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
         if request.url.path.startswith("/api/"):
             logger.info("mode=%s request_id=%s method=%s status=%s",
-                        MODE, request.state.request_id, request.method, response.status_code)
+                        mode, request.state.request_id, request.method, response.status_code)
         return response
 
     @app.exception_handler(StarletteHTTPException)
@@ -95,6 +106,29 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.exception_handler(RequestValidationError)
     async def invalid_request(request: Request, error: RequestValidationError) -> JSONResponse:
         return error_response(request, 422, "INVALID_REQUEST")
+
+    @app.get("/")
+    def index() -> FileResponse:
+        return FileResponse(APP_DIR / "static" / "index.html", media_type="text/html")
+
+    @app.get("/api/health")
+    def health() -> dict:
+        if work:
+            with work_transaction(settings):
+                pass
+        return {"mode": mode, "status": "ok", "environment": settings.environment}
+
+    if work:
+        from .work_auth import register_work_auth
+        from .work_ledger import register_work_ledger
+
+        register_work_auth(app, settings)
+        register_work_ledger(app, settings)
+        return app
+
+    stores = json.loads((APP_DIR / "fixtures" / "v2-ledgers.json").read_text(encoding="utf-8"))
+    stores_by_id = {store["id"]: store for store in stores}
+    sessions = TestSessions(settings.test_password, settings.session_seconds)
 
     def account_for(request: Request) -> TestAccount:
         account = sessions.resolve(request.cookies.get(COOKIE_NAME))
@@ -129,14 +163,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     def employee_summary(employee: dict) -> dict:
         return {"id": employee["id"], "name": employee["name"]}
-
-    @app.get("/")
-    def index() -> FileResponse:
-        return FileResponse(APP_DIR / "static" / "index.html", media_type="text/html")
-
-    @app.get("/api/health")
-    def health() -> dict:
-        return {"mode": MODE, "status": "ok", "environment": settings.environment}
 
     @app.post("/api/auth/login", dependencies=[Depends(check_origin)])
     def login(body: Login, request: Request, response: Response) -> dict:
