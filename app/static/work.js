@@ -1,0 +1,307 @@
+"use strict";
+
+const workLedger = (() => {
+  let state = null;
+  let navigation = 0;
+  const form = () => byId("work-form");
+  const money = number => {
+    const digits = String(number).padStart(3, "0");
+    return digits.slice(0, -2) + "." + digits.slice(-2);
+  };
+  const cents = value => {
+    const match = /^([0-9]{1,7})(?:\.([0-9]{1,2}))?$/.exec(value.trim());
+    if (!match) throw new Error("请输入有效的金额，最多两位小数。");
+    return Number(match[1]) * 100 + Number((match[2] || "").padEnd(2, "0"));
+  };
+  const title = record => record.status === "draft" ? "未提交" : "等待审核";
+  const today = () => new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Singapore", year: "numeric", month: "2-digit", day: "2-digit",
+  }).format(new Date());
+
+  function notice(text = "") {
+    setText("work-message", text);
+    byId("work-message").hidden = !text;
+  }
+
+  function errorText(error) {
+    if (error.status === 409) return "记录状态已变化，请重新打开最新记录。";
+    if (error.status === 422) return "请检查日期、金额、服务及员工选项。";
+    if ([403, 404].includes(error.status)) return "此账号当前无法操作这条记录或门店。";
+    return "暂时无法读取或保存记工数据，请稍后重试。";
+  }
+
+  function button(parent, text, action) {
+    const item = addText(parent, "button", text, "local-link");
+    item.type = "button";
+    item.addEventListener("click", action);
+    return item;
+  }
+
+  function clear() {
+    navigation++;
+    state = null;
+    byId("work-page").hidden = true;
+    byId("work-records").replaceChildren();
+    byId("work-memberships").replaceChildren();
+    form().reset();
+    form().hidden = true;
+  }
+
+  function fill(record) {
+    state.editing = record;
+    state.dirty = false;
+    const fields = form().elements;
+    form().reset();
+    fields.business_date.value = record?.business_date || byId("work-day").value;
+    if (record && !Array.from(fields.service_id.options).some(option => option.value === record.service_id)) {
+      fields.service_id.add(new Option(record.service_name, record.service_id));
+    }
+    fields.service_id.value = record?.service_id || state.options.services[0]?.id || "";
+    fields.amount.value = record ? money(record.amount_cents) : money(state.options.services[0]?.list_price_cents || 0);
+    fields.discount.value = record?.discount_cents == null ? "" : money(record.discount_cents);
+    for (const name of ["second_employee_id", "gift_reason", "booking_reference", "note"]) fields[name].value = record?.[name] || "";
+    form().querySelector("details").open = ["second_employee_id", "gift_reason", "booking_reference", "note", "discount"]
+      .some(name => fields[name].value);
+    setText("work-entry-heading", record ? "编辑草稿" : "新增服务");
+    byId("work-submit").hidden = !record;
+    form().hidden = false;
+    controls();
+  }
+
+  function controls() {
+    const locked = state.busy || Boolean(state.pending);
+    byId("work-fields").disabled = locked;
+    byId("work-save").disabled = locked;
+    byId("work-submit").disabled = locked || state.dirty;
+    byId("work-add").disabled = locked;
+    byId("work-retry").hidden = state.busy || !state.pending;
+  }
+
+  function body() {
+    const fields = form().elements;
+    const values = { business_date: fields.business_date.value, service_id: fields.service_id.value,
+      amount_cents: cents(fields.amount.value) };
+    if (fields.discount.value.trim()) values.discount_cents = cents(fields.discount.value);
+    for (const name of ["second_employee_id", "gift_reason", "booking_reference", "note"]) {
+      if (fields[name].value.trim()) values[name] = fields[name].value.trim();
+    }
+    return values;
+  }
+
+  async function send() {
+    const current = state;
+    if (!current?.pending || current.busy) return;
+    const { action, payload, id } = current.pending;
+    const url = current.base + "/records" + (action === "create" ? "" : `/${id}/${action}`);
+    current.busy = true;
+    controls();
+    try {
+      const { record } = await api(url, { method:"POST", body:payload, signal: AbortSignal.timeout(15000) });
+      sessionStorage.removeItem(current.key);
+      current.pending = null;
+      if (state !== current) return;
+      if (action === "submit") {
+        form().hidden = true;
+        current.editing = null;
+        notice("已成功提交 1 条服务记录，等待审核。");
+      } else {
+        fill(record);
+        notice("已保存 1 条草稿。");
+      }
+      byId("work-day").value = record.business_date;
+      await refresh();
+    } catch (error) {
+      if (state !== current) return;
+      if ([400,403,404,409,415,422].includes(error.status)) {
+        sessionStorage.removeItem(current.key);
+        current.pending = null;
+        notice(errorText(error));
+      } else if (error.status === 401) {
+        showLogin("会话已结束。请用原账号登录以恢复这次操作。");
+      } else {
+        notice(current.pending ? "尚未确认操作结果。可重试上次操作，系统不会重复记工。" : errorText(error));
+      }
+    } finally {
+      current.busy = false;
+      if (state === current) controls();
+    }
+  }
+
+  function command(action, values, id) {
+    if (state.busy || state.pending) return;
+    const request_key = crypto.randomUUID().replaceAll("-", "");
+    const snapshot = { action, id, payload: {...values,request_key} };
+    try {
+      sessionStorage.setItem(state.key, JSON.stringify(snapshot));
+    } catch {
+      notice("浏览器无法暂存此操作。本次没有发送。");
+      return;
+    }
+    state.pending = snapshot;
+    void send();
+  }
+
+  function showRecord(details, record) {
+    addText(details, "p", `创建人 ${record.created_by} · ${localTime(record.created_at)}`);
+    if (record.submitted_at) addText(details, "p", `提交时间 ${localTime(record.submitted_at)}`);
+    addText(details, "p", `原价 SGD ${money(record.original_price_cents)}`);
+    if (record.discount_cents != null) addText(details, "p", `折扣 SGD ${money(record.discount_cents)}`);
+    for (const [label,key] of [["第二位员工","second_employee_name"],["赠送原因","gift_reason"],
+      ["关联预约","booking_reference"],["备注","note"]]) {
+      if (record[key]) addText(details,"p",`${label} · ${record[key]}`);
+    }
+  }
+
+  const localTime = date => new Intl.DateTimeFormat("zh-SG", {
+    timeZone: "Asia/Singapore", dateStyle:"short",timeStyle:"short",
+  }).format(new Date(date));
+
+  async function refresh() {
+    const current = state;
+    if (!current) return;
+    const day = byId("work-day").value;
+    if (!day) return;
+    try {
+      let { records } = await api(current.base + "/records?day=" + encodeURIComponent(day));
+      if (current !== state || day !== byId("work-day").value) return;
+      if (byId("work-issues").checked && current.role !== "employee") records = records.filter(record => record.needs_check);
+      const list = byId("work-records");
+      list.replaceChildren();
+      if (!records.length) addText(list,"p","该日期暂无记录。","muted");
+      for (const record of records) {
+        const card = addText(list,"article","","work-record");
+        addText(card,"h3",record.service_name);
+        addText(card,"p",`${record.employee_name} · SGD ${money(record.amount_cents)} · ${title(record)}`);
+        if (record.needs_check) addText(card,"p","金额待核对","pill alert");
+        if (record.status === "draft") {
+          button(card,"编辑草稿", () => { if (!state.busy && !state.pending) fill(record); });
+        } else {
+          const detail = addText(card,"details","");
+          addText(detail,"summary","查看详情");
+          showRecord(detail,record);
+        }
+      }
+    } catch (error) {
+      if (current !== state) return;
+      if (error.status === 401) showLogin("会话已结束，请重新登录。");
+      else notice(errorText(error));
+    }
+  }
+
+  async function loadPermissions() {
+    const current = state;
+    if (current?.role !== "owner") return;
+    try {
+      const { memberships } = await api(current.base + "/memberships");
+      if (state !== current) return;
+      const options = byId("work-memberships");
+      options.replaceChildren();
+      for (const member of memberships) {
+        const line = addText(options,"form","","work-record");
+        addText(line,"p",`${member.username} · ${member.role === "manager" ? "店长" : "员工"} · ${member.active ? "已授权" : "已停用"}`);
+        const label = addText(line,"label","原因 ");
+        const input = addText(label,"input","");
+        input.required = true;
+        input.maxLength = 240;
+        const update = addText(line,"button",member.active ? "停用门店访问" : "恢复门店访问","local-link");
+        update.type = "submit";
+        line.addEventListener("submit",async event => {
+          event.preventDefault();
+          update.disabled = true;
+          try {
+            await api(`${current.base}/memberships/${member.id}`, {method:"POST",body:{active:!member.active,reason:input.value}});
+            notice("门店访问权限已更新。");
+            await loadPermissions();
+          } catch (error) {
+            notice(errorText(error));
+          } finally {
+            update.disabled = false;
+          }
+        });
+      }
+    } catch (error) { notice(errorText(error)); }
+  }
+
+  async function navigate(viewer,stores) {
+    clear();
+    const sequence = navigation;
+    const hash = location.hash.slice(1);
+    const first = stores[0];
+    const selected = hash === "" || (hash === "management" && viewer.management) ? first :
+      stores.find(item => hash === `stores/${item.id}`);
+    const nav = byId("store-nav");
+    nav.replaceChildren();
+    for (const store of stores) addLink(addText(nav,"li",""),store.name,storeHash(store));
+    byId("employee-nav-section").hidden = true;
+    byId("management-nav").hidden = true;
+    if (!selected) {
+      showStatus("此账号没有可查看的门店，请联系负责人。");
+      return;
+    }
+    notice();
+    showStatus();
+    const root = "/api/work/stores/" + encodeURIComponent(selected.id);
+    const employee = viewer.role === "employee";
+    state = { base:root, role:viewer.role, key:`beautyledger-work:${viewer.username}:${selected.id}`, editing:null };
+    const storeSelect = byId("work-store");
+    storeSelect.replaceChildren(...stores.map(store => new Option(store.name,store.id)));
+    storeSelect.value = selected.id;
+    byId("work-store-label").hidden = stores.length < 2;
+    byId("work-day").value = today();
+    byId("work-issues").checked = false;
+    byId("work-issues-label").hidden = employee;
+    byId("work-permissions").hidden = viewer.role !== "owner";
+    byId("work-add").hidden = !employee;
+    setText("work-heading",employee ? "今日记工" : viewer.management ? "三店记工管理" : "待审核记录");
+    setText("work-list-heading",employee ? "我的记录" : "员工提交记录");
+    setText("work-identity",selected.name);
+    byId("work-page").hidden = false;
+    try {
+      if (employee) {
+        const options = await api(root + "/options");
+        if (navigation !== sequence) return;
+        state.options = options;
+        setText("work-identity",`${selected.name} · ${options.employee}`);
+        byId("work-service").replaceChildren(...options.services.map(service => new Option(service.name,service.id)));
+        byId("work-second").replaceChildren(new Option("无",""),...options.colleagues.map(person => new Option(person.name,person.id)));
+        const pending = JSON.parse(sessionStorage.getItem(state.key) || "null");
+        if (pending && ["create","edit","submit"].includes(pending.action) && /^[a-f0-9]{32}$/.test(pending.payload?.request_key)
+            && (pending.action === "create" || /^[a-f0-9]{32}$/.test(pending.id))) state.pending = pending;
+        controls();
+      }
+      await refresh();
+      if (navigation !== sequence) return;
+      if (state.pending) void send();
+      if (viewer.management) await loadPermissions();
+    } catch (error) {
+      if (navigation === sequence) notice(errorText(error));
+    }
+  }
+
+  function setup() {
+    byId("work-day").addEventListener("change", refresh);
+    byId("work-issues").addEventListener("change", refresh);
+    byId("work-store").addEventListener("change", event => { location.hash = "stores/" + event.target.value; });
+    byId("work-add").addEventListener("click", () => { if (state?.options) { fill(null); form().elements.service_id.focus(); } });
+    byId("work-close").addEventListener("click", () => { form().hidden = true; });
+    byId("work-retry").addEventListener("click", send);
+    form().addEventListener("input", () => { state.dirty = true; controls(); });
+    byId("work-service").addEventListener("change", event => {
+      const selected = state.options.services.find(service => service.id === event.target.value);
+      if (selected) form().elements.amount.value = money(selected.list_price_cents);
+    });
+    form().addEventListener("submit", event => {
+      event.preventDefault();
+      try {
+        const values = body();
+        if (state.editing) command("edit", {...values,revision:state.editing.revision},state.editing.id);
+        else command("create",values);
+      } catch (error) { notice(error.message); }
+    });
+    byId("work-submit").addEventListener("click", () => {
+      if (state.editing && !state.dirty) command("submit", {revision:state.editing.revision},state.editing.id);
+    });
+  }
+
+  return {clear,navigate,setup};
+})();

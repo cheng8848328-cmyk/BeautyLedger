@@ -29,7 +29,7 @@
         </nav>
       </div>
       <div class="account-bar">
-        <span class="environment">TEST_ONLY · 合成数据</span>
+        <span class="environment" id="environment-label">TEST_ONLY · 合成数据</span>
         <button id="logout-button" class="local-link logout-button" type="button" hidden>退出</button>
       </div>
     </div>
@@ -37,16 +37,58 @@
   <div class="frame">
     <p id="load-message" class="load-message" role="status">正在连接本地服务…</p>
     <main id="login-page" hidden>
-      <div class="title-band"><h1>测试登录</h1></div>
+      <div class="title-band"><h1 id="login-heading">测试登录</h1></div>
       <form id="login-form" class="panel login-form" method="post" action="/api/auth/login">
-        <p class="identity">使用合成测试账号 employee、manager 或 owner。</p>
+        <p class="identity" id="login-hint">使用合成测试账号 employee、manager 或 owner。</p>
         <label>账号<input id="username" name="username" autocomplete="username" required maxlength="48"></label>
-        <label>测试密码<input id="password" name="password" type="password" autocomplete="current-password" required maxlength="128"></label>
+        <label><span id="password-label">测试密码</span><input id="password" name="password" type="password" autocomplete="current-password" required maxlength="128"></label>
         <button class="login-submit" type="submit">登录</button>
         <p id="login-error" role="alert" hidden></p>
       </form>
     </main>
     <noscript><p class="load-message">请使用启用 JavaScript 的 Edge 或 Chrome 打开本页。</p></noscript>
+    <main id="work-page" hidden>
+      <div class="title-band"><h1 id="work-heading" tabindex="-1">今日记工</h1><p id="work-identity" class="muted"></p></div>
+      <div class="panel work-toolbar">
+        <label id="work-store-label">门店<select id="work-store"></select></label>
+        <label>查看日期<input id="work-day" type="date" required></label>
+        <button id="work-add" type="button" class="login-submit">新增服务</button>
+        <label id="work-issues-label"><input id="work-issues" type="checkbox"> 只看异常记录</label>
+      </div>
+      <p id="work-message" class="load-message" role="status" hidden></p>
+      <button id="work-retry" class="login-submit" type="button" hidden>重试上次操作</button>
+      <form id="work-form" class="panel work-panel" hidden>
+        <h2 id="work-entry-heading">新增服务</h2>
+        <fieldset id="work-fields" class="work-fields">
+          <label>营业日期<input id="work-business-date" name="business_date" type="date" required min="1000-01-01" max="9999-12-31"></label>
+          <label>服务项目<select id="work-service" name="service_id" required></select></label>
+          <label>实际收费（SGD）<input name="amount" inputmode="decimal" maxlength="10" required></label>
+          <details class="work-options">
+            <summary>更多选项</summary>
+            <div class="work-fields">
+              <label>第二位服务员工<select id="work-second" name="second_employee_id"></select></label>
+              <label>折扣（SGD）<input name="discount" inputmode="decimal" maxlength="10"></label>
+              <label>赠送原因<input name="gift_reason" maxlength="240"></label>
+              <label>关联预约<input name="booking_reference" maxlength="64"></label>
+              <label>备注<textarea name="note" maxlength="500" rows="2"></textarea></label>
+            </div>
+          </details>
+        </fieldset>
+        <div class="work-actions">
+          <button class="login-submit" id="work-save" type="submit">保存草稿</button>
+          <button class="login-submit" id="work-submit" type="button" hidden>提交审核</button>
+          <button class="local-link" id="work-close" type="button">收起</button>
+        </div>
+      </form>
+      <section class="panel work-panel" aria-labelledby="work-list-heading">
+        <h2 id="work-list-heading">我的记录</h2>
+        <div id="work-records" class="work-records"></div>
+      </section>
+      <details id="work-permissions" class="panel work-panel" hidden>
+        <summary>门店访问权限</summary>
+        <div id="work-memberships" class="work-records"></div>
+      </details>
+    </main>
     <main id="directory-page" hidden>
       <div class="title-band">
         <div>
@@ -152,6 +194,7 @@
     </main>
   </div>
 
+  <script defer src="/assets/work.js"></script>
   <script defer src="/assets/app.js"></script>
 </body>
 </html>

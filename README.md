@@ -1,5 +1,7 @@
 # BeautyLedger 第一阶段基础工程
 
+Phase 1.1 的合成 MySQL 记工环境、员工与店长验收流程及回滚操作见 [Phase 1.1 交付报告](docs/phase1.1-delivery.md)。以下章节适用于原 V2 `TEST_ONLY` 演示。
+
 本地可操作测试版 · 2026 年 11 月 25 日 · `TEST_ONLY`
 
 本工程提供登录验证、门店及员工目录、日期筛选、个人月表和每日详情。业务查询只读取 Web Trial v2 的三店六人合成样例。测试账号、授权范围、会话期限和年份范围用于本轮验证。2026 年 12 月 14 日和 12 月 21–30 日分别保留为阶段测试版与完整验收的计划目标。
@@ -78,7 +80,7 @@ BeautyLedger_Phase1/
 在项目目录运行 API 回归。测试进程临时生成并显式注入合成凭据，外部环境无需提供口令。
 
 ~~~powershell
-.\.venv\Scripts\python.exe -B -W error -m unittest discover -s tests -v
+.\.venv\Scripts\python.exe -B -W error -m unittest discover -s tests -p test_api.py -v
 ~~~
 
 浏览器测试需先启动本机服务。在第二个 PowerShell 窗口，通过隐藏输入提供与服务启动时相同的临时口令。

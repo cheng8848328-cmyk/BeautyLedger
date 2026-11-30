@@ -1,5 +1,6 @@
 const assert = require("node:assert/strict");
 const { spawn } = require("node:child_process");
+const { createHash, X509Certificate } = require("node:crypto");
 const { existsSync } = require("node:fs");
 const { mkdtemp, readFile, rm } = require("node:fs/promises");
 const { tmpdir } = require("node:os");
@@ -7,11 +8,13 @@ const { dirname, join } = require("node:path");
 const { setTimeout: delay } = require("node:timers/promises");
 
 const base = new URL(process.argv[2] || "http://127.0.0.1:8000/");
-assert.equal(base.protocol, "http:");
+const work = process.argv[3] === "--work";
+assert.equal(base.protocol, work ? "https:" : "http:");
 assert.ok(["127.0.0.1", "localhost"].includes(base.hostname));
 const password = process.env.BL1_TEST_PASSWORD;
-if (!password || !password.trim()) {
-  console.error("Set BL1_TEST_PASSWORD explicitly before running the TEST_ONLY browser smoke test.");
+const accounts = work ? JSON.parse(process.env.BL1_TEST_ACCOUNT_PASSWORDS || "{}") : {};
+if (work ? !accounts["demo-jc-01"] || !accounts["demo-manager"] || !process.env.BL1_WEB_CERT : !password?.trim()) {
+  console.error("Provide explicit credentials and the certificate for the selected synthetic test mode.");
   process.exit(1);
 }
 const windowsPrograms = process.env.ProgramFiles || "C:\\Program Files";
@@ -53,6 +56,11 @@ async function browserScenario(executable, width, height, touch) {
   const args = ["--headless=new", "--remote-debugging-port=0", "--no-first-run",
     "--no-default-browser-check", "--disable-background-networking", "--disable-extensions",
     "--disable-sync", "--disable-gpu", "--no-proxy-server", "--user-data-dir=" + profile];
+  if (work) {
+    const certificate = new X509Certificate(await readFile(process.env.BL1_WEB_CERT));
+    const spki = certificate.publicKey.export({ type: "spki", format: "der" });
+    args.push("--ignore-certificate-errors-spki-list=" + createHash("sha256").update(spki).digest("base64"));
+  }
   if (process.env.BL1_TEST_NESTED_SANDBOX === "1") args.push("--no-sandbox");
   const child = spawn(executable, [...args, "about:blank"],
                       { stdio: ["ignore", "ignore", "ignore"], windowsHide: true });
@@ -64,7 +72,8 @@ async function browserScenario(executable, width, height, touch) {
       if (launchError) throw launchError;
       if (child.exitCode !== null) throw new Error("Browser exited: " + child.exitCode);
       const content = await readFile(join(profile, "DevToolsActivePort"), "utf8").catch(() => "");
-      return content.split("\n")[0];
+      const [number, path] = content.trim().split(/\r?\n/);
+      return /^\d+$/.test(number) && path?.startsWith("/devtools/browser/") ? number : null;
     }, "the browser debugger port");
     const targets = await (await fetch("http://127.0.0.1:" + port + "/json/list",
                                        { signal: AbortSignal.timeout(5000) })).json();
@@ -145,6 +154,12 @@ async function browserScenario(executable, width, height, touch) {
         "; " + element(selector) + ".dispatchEvent(new Event('change', {bubbles:true}));");
     }
 
+    async function typeAmount(value) {
+      const input = element("#work-form input[name=amount]");
+      await evaluate(input + ".value = " + JSON.stringify(value) + ";" +
+                     input + ".dispatchEvent(new Event('input', {bubbles:true}));");
+    }
+
     await command("Page.enable");
     await command("Runtime.enable");
     await command("Network.enable");
@@ -154,6 +169,53 @@ async function browserScenario(executable, width, height, touch) {
     const navigation = await command("Page.navigate", { url: base.href });
     assert.equal(navigation.errorText, undefined, JSON.stringify(navigation));
     await waitFor(visible("#login-page"));
+    if (work) {
+      const amount = `${width}.${executable === chrome ? "83" : "27"}`;
+      const finalAmount = amount.replace(/\d$/, "9");
+      await login("demo-jc-01", accounts["demo-jc-01"]);
+      await waitFor(textIs("#work-heading", "今日记工") + " && " + visible("#work-add"));
+      await waitFor(element("#work-service") + ".options.length > 0");
+      await click("#work-add");
+      assert.equal(await evaluate(element("#work-form details") + ".open"), false);
+      await click("#work-form details summary");
+      assert.equal(await evaluate(visible("#work-form input[name=discount]")), true);
+      await click("#work-form details summary");
+      await typeAmount(amount);
+      await click("#work-save");
+      await waitFor(textIs("#work-message", "已保存 1 条草稿。"));
+      await command("Page.reload");
+      await waitFor(visible("#work-page") + " && " + element("#work-records") + ".innerText.includes(" + JSON.stringify(`SGD ${amount} · 未提交`) + ")");
+      const index = await evaluate("[...document.querySelectorAll('#work-records article')].findIndex(card => card.innerText.includes(" + JSON.stringify(`SGD ${amount} · 未提交`) + ")) + 1");
+      await click(`#work-records article:nth-child(${index}) button`);
+      assert.equal(await evaluate(element("#work-form input[name=amount]") + ".value"), amount);
+      await typeAmount(finalAmount);
+      assert.equal(await evaluate(element("#work-submit") + ".disabled"), true);
+      await click("#work-save");
+      await waitFor(element("#work-records") + ".innerText.includes(" + JSON.stringify(`SGD ${finalAmount} · 未提交`) + ")");
+      await click("#work-submit");
+      await waitFor(textIs("#work-message", "已成功提交 1 条服务记录，等待审核。"));
+      await click("#logout-button");
+      await waitFor(visible("#login-page"));
+      await login("demo-manager", accounts["demo-manager"]);
+      await waitFor(textIs("#work-heading", "待审核记录"));
+      const contains = JSON.stringify(`SGD ${finalAmount} · 等待审核`);
+      await waitFor(element("#work-records") + ".innerText.includes(" + contains + ")");
+      const review = await evaluate("[...document.querySelectorAll('#work-records article')].findIndex(card => card.innerText.includes(" + contains + ")) + 1");
+      await click(`#work-records article:nth-child(${review}) summary`);
+      const details = await evaluate(element(`#work-records article:nth-child(${review})`) + ".innerText");
+      assert.match(details, /创建人.*demo-jc-01/);
+      assert.match(details, /提交时间/);
+      assert.doesNotMatch(details, /request_key|pending_review|\b[a-f0-9]{32}\b/);
+      assert.equal(await evaluate(visible("#work-add")), false);
+      assert.equal(await evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth"), true);
+      const origins = [...new Set(requests.filter(url => /^https?:/.test(url)).map(url => new URL(url).origin))];
+      assert.deepEqual(origins, [base.origin]);
+      assert.deepEqual(errors, []);
+      const browser = await command("Browser.getVersion");
+      console.log(JSON.stringify({ browser: browser.product, viewport: [width, height], touch,
+                                   mode: "WORK_LEDGER", result: "PASS" }));
+      return;
+    }
     assert.equal(await evaluate(visible("#ledger")), false);
     await login("owner", "deliberately-wrong");
     await waitFor(visible("#login-error"));
@@ -244,14 +306,22 @@ async function browserScenario(executable, width, height, touch) {
 }
 
 (async () => {
-  const status = await fetch(new URL("/api/health", base), { signal: AbortSignal.timeout(5000) });
-  assert.equal((await status.json()).mode, "TEST_ONLY");
-  await browserScenario(edge, 1440, 900, false);
-  await browserScenario(edge, 768, 1024, true);
-  await browserScenario(chrome, 390, 844, true);
+  if (!work) {
+    const status = await fetch(new URL("/api/health", base), { signal: AbortSignal.timeout(5000) });
+    assert.equal((await status.json()).mode, "TEST_ONLY");
+  }
+  const viewports = {desktop:[edge,1440,900,false], tablet:[edge,768,1024,true],
+                     ...(work && {edgePhone:[edge,390,844,true]}), chromePhone:[chrome,390,844,true]};
+  const requested = process.argv[4];
+  if (requested) assert.ok(Object.hasOwn(viewports, requested));
+  for (const [name, configuration] of Object.entries(viewports)) {
+    if (!requested || requested === name) await browserScenario(...configuration);
+  }
 })().catch(error => {
-  const escaped = JSON.stringify(password).slice(1, -1);
-  const message = String(error.stack || error).split(password).join("[redacted]");
-  console.error(message.split(escaped).join("[redacted]"));
+  let message = String(error.stack || error);
+  for (const secret of [password, ...Object.values(accounts)].filter(Boolean)) {
+    message = message.split(secret).join("[redacted]").split(JSON.stringify(secret).slice(1, -1)).join("[redacted]");
+  }
+  console.error(message);
   process.exitCode = 1;
 });

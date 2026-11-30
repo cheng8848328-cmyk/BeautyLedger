@@ -22,6 +22,7 @@ let periodLimits = null;
 let currentRoute = null;
 let selectedDay = null;
 let routeVersion = 0;
+let appMode = "TEST_ONLY";
 
 const loginPage = byId("login-page");
 const loginForm = byId("login-form");
@@ -33,19 +34,20 @@ class ApiError extends Error {
     super(problem?.error?.code || "REQUEST_FAILED");
     this.status = response.status;
     this.requestId = response.headers.get("X-Request-ID");
+    this.mode = problem?.mode;
   }
 }
 
-async function api(path, { method = "GET", body } = {}) {
+async function api(path, { method = "GET", body, signal } = {}) {
   const headers = { Accept: "application/json" };
   if (body !== undefined) headers["Content-Type"] = "application/json";
   const response = await fetch(path, {
-    method, headers, credentials: "same-origin",
+    method, headers, signal, credentials: "same-origin",
     body: body === undefined ? undefined : JSON.stringify(body)
   });
   if (response.status === 204) return null;
   const result = await response.json().catch(() => null);
-  if (!response.ok || result?.mode !== "TEST_ONLY") {
+  if (!response.ok || !["TEST_ONLY", "WORK_LEDGER"].includes(result?.mode)) {
     throw new ApiError(response, result);
   }
   return result;
@@ -57,7 +59,16 @@ function showStatus(message = "") {
 }
 
 function withRequestId(message, error) {
-  return error.requestId ? message + " 请求编号 " + error.requestId : message;
+  return error.requestId && appMode === "TEST_ONLY" ? message + " 请求编号 " + error.requestId : message;
+}
+
+function setMode(mode) {
+  appMode = mode;
+  const work = mode === "WORK_LEDGER";
+  setText("environment-label", work ? "本机试用 · 合成数据" : "TEST_ONLY · 合成数据");
+  setText("login-heading", work ? "员工登录" : "测试登录");
+  setText("login-hint", work ? "请使用分配给你的个人账号。" : "使用合成测试账号 employee、manager 或 owner。");
+  setText("password-label", work ? "密码" : "测试密码");
 }
 
 function defaultPeriod() {
@@ -304,6 +315,10 @@ function renderLedger({ store, employee, period }, ledger) {
 
 async function renderRoute() {
   if (!viewer) return;
+  if (viewer.mode === "WORK_LEDGER") {
+    await workLedger.navigate(viewer, stores);
+    return;
+  }
   const requested = ++routeVersion;
   const oldRoute = currentRoute;
   const route = readRoute();
@@ -356,6 +371,16 @@ function changePeriod() {
 
 async function enter(profile) {
   const directory = await api("/api/stores");
+  if (profile.mode === "WORK_LEDGER") {
+    setMode(profile.mode);
+    viewer = profile;
+    stores = directory.stores;
+    loginPage.hidden = true;
+    menuButton.hidden = false;
+    logoutButton.hidden = false;
+    await renderRoute();
+    return;
+  }
   const available = await Promise.all(directory.stores.map(async store => {
     const { employees } = await api("/api/stores/" + encodeURIComponent(store.id) + "/employees");
     return { id: store.id, name: store.name, employees };
@@ -385,6 +410,7 @@ async function enter(profile) {
 function showLogin(message = "") {
   routeVersion++;
   viewer = null;
+  workLedger.clear();
   stores = [];
   periodLimits = null;
   currentRoute = null;
@@ -406,7 +432,7 @@ function showLogin(message = "") {
   menuButton.hidden = true;
   logoutButton.hidden = true;
   loginPage.hidden = false;
-  document.title = "BeautyLedger · TEST_ONLY";
+  document.title = appMode === "WORK_LEDGER" ? "BeautyLedger · 员工登录" : "BeautyLedger · TEST_ONLY";
   showStatus(message);
 }
 
@@ -426,7 +452,8 @@ async function submitLogin(event) {
     await enter(profile);
   } catch (error) {
     errorMessage.textContent = withRequestId(
-      error.status === 401 ? "测试账号或密码不正确。" : "登录未完成。请检查本地服务后重试。",
+      error.status === 401 ? (appMode === "WORK_LEDGER" ? "账号或密码不正确。" : "测试账号或密码不正确。")
+        : error.status === 429 ? "尝试次数过多，请稍后再试。" : "登录未完成。请检查本地服务后重试。",
       error
     );
     errorMessage.hidden = false;
@@ -454,6 +481,7 @@ async function logout() {
 }
 
 function setup() {
+  workLedger.setup();
   loginForm.addEventListener("submit", submitLogin);
   logoutButton.addEventListener("click", logout);
 
@@ -489,6 +517,10 @@ function setup() {
 }
 
 setup();
-api("/api/auth/session").then(enter).catch(error => {
-  showLogin(error.status === 401 ? "" : withRequestId("无法连接本地测试服务。请检查启动状态。", error));
+api("/api/health").then(result => {
+  setMode(result.mode);
+  return api("/api/auth/session");
+}).then(enter).catch(error => {
+  if (error.mode) setMode(error.mode);
+  showLogin(error.status === 401 ? "" : withRequestId("无法连接本地服务。请检查启动状态。", error));
 });
