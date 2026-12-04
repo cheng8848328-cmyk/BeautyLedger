@@ -1,0 +1,3 @@
+# Checksums use the stored migration bytes.
+app/migrations/*.sql text eol=lf
+app/migrations/*.schema.json text eol=lf

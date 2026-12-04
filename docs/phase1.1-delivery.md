@@ -49,11 +49,12 @@ Windows，CPython 3.12.15，MySQL 8.4.13。测试使用合成数据。
 
 四种业务浏览器视口均检查中文回执、次要字段展开和收起、刷新后草稿回填、提交后店长详情、页面宽度、仅访问本机 HTTP(S) 端点及无 JavaScript 异常。日志保存在项目旁 `BeautyLedger-Phase1.1-Local` 中的 `legacy-api-results.log`、`integration-results.log` 和 `browser-all.log`。迁移文件 `app/migrations/001_work.sql` 的 SHA-256 为 `6991f67698ec4be46754a58b183916d137eb7ff7b23a89f6c23e061602f99df3`。
 
-关闭人工验收窗口后，可从 `BeautyLedger-Phase1.1-Local` 重跑隔离验证。`integration` 和 `browser` 会清理专用测试库中的测试记录，人工开发库继续独立保存。
+自动化验证使用独立合成库。先按 [WP10a 合成 MySQL 指南](wp10a-database-development.md) 配置显式 `BL1_TEST_*` 环境和 TLS。然后可从 `BeautyLedger-Phase1.1-Local` 使用兼容入口。`scope` 只读，`integration` 清理合成测试记录，`browser` 启动本次专属的测试应用。手工 UAT 仍使用 `Start-UAT.cmd`，旧 `restart` 和 `launcher` 自动化命令已停用。
 
 ```powershell
+.\venv\Scripts\python.exe -B .\verify.py scope
 .\venv\Scripts\python.exe -B -W error .\verify.py integration
-.\venv\Scripts\python.exe -B .\verify.py browser
+.\venv\Scripts\python.exe -B .\verify.py browser --precheck
 ```
 
 ## 四、代码变更与本地提交

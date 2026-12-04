@@ -11,9 +11,12 @@ from uuid import uuid4
 import httpx
 import pymysql
 
-from app.main import create_app
+from app.main import TEST_RUN_HEADER, create_app
 from app.work_auth import COOKIE
-from app.work_db import DatabaseUnavailable, WorkSettings, migrate, work_transaction
+from app.work_db import (
+    HOST, DatabaseUnavailable, TestDatabaseConfigurationError, WorkSettings, migrate,
+    synthetic_test_transaction, verify_test_database,
+)
 
 
 STORE = "joo-chiat"
@@ -25,14 +28,28 @@ BASE = f"/api/work/stores/{STORE}/records"
 class WorkLedgerTests(unittest.IsolatedAsyncioTestCase):
     @classmethod
     def setUpClass(cls):
-        cls.settings = WorkSettings.from_environ()
-        cls.operator = WorkSettings.from_environ(migration=True)
-        if cls.settings.environment != "work-test" or cls.operator.database != "beautyledger_test":
-            raise RuntimeError("Work tests require the specifically isolated beautyledger_test schema.")
-        cls.passwords = json.loads(os.environ["BL1_TEST_ACCOUNT_PASSWORDS"])
+        cls.settings = WorkSettings.from_test_environ()
+        cls.operator = WorkSettings.from_test_environ(migration=True)
+        if cls.settings.username == cls.operator.username:
+            raise TestDatabaseConfigurationError("Use separate synthetic runtime and migration accounts.")
+        try:
+            cls.passwords = json.loads(os.environ.get("BL1_TEST_ACCOUNT_PASSWORDS", ""))
+        except ValueError:
+            raise TestDatabaseConfigurationError("Set BL1_TEST_ACCOUNT_PASSWORDS for the seeded synthetic accounts.") from None
+        if not isinstance(cls.passwords, dict) or any(
+                not isinstance(cls.passwords.get(account), str) or not cls.passwords[account].strip()
+                for account in ("demo-jc-01", "demo-jc-02", "demo-manager", "demo-owner")):
+            raise TestDatabaseConfigurationError("Set BL1_TEST_ACCOUNT_PASSWORDS for the seeded synthetic accounts.")
+        verify_test_database(cls.settings)
+        state = verify_test_database(cls.operator)
+        print(json.dumps({"environment": cls.operator.environment, "host": HOST, "port": cls.operator.port,
+                          "database": cls.operator.database, "schema_version": state.version,
+                          "pending": [item.name for item in state.pending]}), flush=True)
+        if state.pending:
+            raise TestDatabaseConfigurationError("Apply the pending migrations on the verified synthetic schema first.")
 
     async def asyncSetUp(self):
-        with work_transaction(self.operator) as db:
+        with synthetic_test_transaction(self.operator) as db:
             for table in ("record_audit_logs", "record_requests", "service_records", "staff_sessions", "login_limits"):
                 db.execute(f"DELETE FROM {table}")
             db.execute("UPDATE users SET enabled=1")
@@ -40,8 +57,10 @@ class WorkLedgerTests(unittest.IsolatedAsyncioTestCase):
         self.app = create_app(self.settings)
 
     def client(self, app=None, cookies=None):
-        client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app or self.app),
-                                   base_url=self.settings.origin, cookies=cookies)
+        target = app or self.app
+        client = httpx.AsyncClient(transport=httpx.ASGITransport(app=target),
+                                   base_url=self.settings.origin, cookies=cookies,
+                                   headers={TEST_RUN_HEADER: target.state.work_test_run})
         self.addAsyncCleanup(client.aclose)
         return client
 
@@ -71,11 +90,12 @@ class WorkLedgerTests(unittest.IsolatedAsyncioTestCase):
                                {"revision":record["revision"],"request_key":uuid4().hex,**overrides})
 
     def read(self, sql, parameters=()):
-        with work_transaction(self.operator) as db:
+        with synthetic_test_transaction(self.operator) as db:
             db.execute(sql,parameters)
             return db.fetchall()
 
     def test_migration_is_repeatable_and_all_tables_are_innodb(self):
+        self.operator.require_synthetic_test()
         migrate(self.operator)
         self.assertEqual(self.read("SELECT version FROM phase1_schema_versions"), [{"version":1}])
         self.assertEqual(self.read("SELECT COUNT(*) AS n FROM information_schema.tables WHERE table_schema=DATABASE() AND engine<>'InnoDB'"),[{"n":0}])
@@ -105,7 +125,7 @@ class WorkLedgerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_disabled_account_denies_existing_session_and_login(self):
         client = await self.signed()
-        with work_transaction(self.operator) as db:
+        with synthetic_test_transaction(self.operator) as db:
             db.execute("UPDATE users SET enabled=0 WHERE username='demo-jc-01'")
         self.assertEqual((await client.get(BASE,params={"day":DAY})).status_code,401)
         self.assertEqual((await self.login(client)).status_code,401)
@@ -214,12 +234,12 @@ class WorkLedgerTests(unittest.IsolatedAsyncioTestCase):
 
     def test_foreign_key_and_append_only_audit_runtime_permissions(self):
         with self.assertRaises(DatabaseUnavailable) as invalid:
-            with work_transaction(self.settings) as db:
+            with synthetic_test_transaction(self.settings) as db:
                 db.execute("INSERT INTO staff_sessions VALUES (%s,%s,%s)",(bytes(32),999999999,9999999999))
         self.assertEqual(invalid.exception.__cause__.args[0],1452)
         for statement in ("UPDATE record_audit_logs SET reason='fake'", "DELETE FROM record_audit_logs"):
             with self.assertRaises(DatabaseUnavailable) as denied:
-                with work_transaction(self.settings) as db:
+                with synthetic_test_transaction(self.settings) as db:
                     db.execute(statement)
             self.assertEqual(denied.exception.__cause__.args[0],1142)
 

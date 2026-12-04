@@ -1,19 +1,39 @@
 const assert = require("node:assert/strict");
 const { spawn } = require("node:child_process");
-const { createHash, X509Certificate } = require("node:crypto");
+const { createHash, randomBytes, X509Certificate } = require("node:crypto");
 const { existsSync } = require("node:fs");
-const { mkdtemp, readFile, rm } = require("node:fs/promises");
+const { mkdtemp, readFile, realpath, rm } = require("node:fs/promises");
+const { get } = require("node:https");
 const { tmpdir } = require("node:os");
 const { dirname, join } = require("node:path");
 const { setTimeout: delay } = require("node:timers/promises");
 
-const base = new URL(process.argv[2] || "http://127.0.0.1:8000/");
+let base;
+try {
+  base = new URL(process.argv[2] || "http://127.0.0.1:8000/");
+} catch {
+  throw new Error("Provide a valid loopback test URL.");
+}
 const work = process.argv[3] === "--work";
 assert.equal(base.protocol, work ? "https:" : "http:");
 assert.ok(["127.0.0.1", "localhost"].includes(base.hostname));
+if (work) {
+  assert.ok(process.argv[2] && process.env.BL1_ENV === "work-test" &&
+    base.hostname === "127.0.0.1" && base.port && !base.username && !base.password &&
+    base.pathname === "/" && !base.search && !base.hash && base.origin === process.env.BL1_TEST_WORK_ORIGIN,
+  "Use the explicit HTTPS BL1_TEST_WORK_ORIGIN of a work-test instance.");
+}
 const password = process.env.BL1_TEST_PASSWORD;
-const accounts = work ? JSON.parse(process.env.BL1_TEST_ACCOUNT_PASSWORDS || "{}") : {};
-if (work ? !accounts["demo-jc-01"] || !accounts["demo-manager"] || !process.env.BL1_WEB_CERT : !password?.trim()) {
+let accounts = {};
+if (work) {
+  try {
+    accounts = JSON.parse(process.env.BL1_TEST_ACCOUNT_PASSWORDS || "{}");
+  } catch {
+    throw new Error("Invalid synthetic account configuration.");
+  }
+}
+if (work ? !accounts?.["demo-jc-01"] || !accounts?.["demo-manager"] || !process.env.BL1_TEST_WEB_CERT ||
+    !process.env.BL1_TEST_WEB_KEY || !process.env.BL1_TEST_PYTHON : !password?.trim()) {
   console.error("Provide explicit credentials and the certificate for the selected synthetic test mode.");
   process.exit(1);
 }
@@ -22,22 +42,74 @@ const windowsProgramsX86 = process.env["ProgramFiles(x86)"] || "C:\\Program File
 const edge = process.env.BL1_TEST_EDGE || join(windowsProgramsX86, "Microsoft", "Edge", "Application", "msedge.exe");
 const chrome = process.env.BL1_TEST_CHROME || join(windowsPrograms, "Google", "Chrome", "Application", "chrome.exe");
 
-async function poll(read, description) {
+function startWorkTarget() {
+  const launch = randomBytes(32).toString("hex");
+  const child = spawn(process.env.BL1_TEST_PYTHON, ["-B", "-m", "app.work_test_server"],
+    { env: { ...process.env, BL1_TEST_BROWSER_LAUNCH_ID: launch },
+      stdio: ["ignore", "pipe", "inherit"], windowsHide: true });
+  const lifetime = new AbortController();
+  const stopped = new Promise(resolve => child.once("close", resolve));
+  child.once("exit", () => lifetime.abort(new Error("The owned work-test instance exited.")));
+  child.once("error", () => lifetime.abort(new Error("Could not start the owned work-test instance.")));
+  let output = "";
+  let ready = false;
+  child.stdout.setEncoding("utf8").on("data", chunk => {
+    output = (output + chunk).slice(-2048);
+    if (output.split(/\r?\n/).includes("WP10A_TEST_LISTENER_READY")) ready = true;
+  });
+  return {
+    launch,
+    signal: lifetime.signal,
+    ready: () => ready,
+    async stop() {
+      if (child.exitCode === null && child.signalCode === null && !lifetime.signal.aborted) child.kill();
+      await stopped;
+    },
+  };
+}
+
+async function verifyWorkTarget(target) {
+  await poll(target.ready, "the owned HTTPS listener", target.signal);
+  const certificate = await readFile(process.env.BL1_TEST_WEB_CERT).catch(() => {
+    throw new Error("Unable to read BL1_TEST_WEB_CERT.");
+  });
+  const response = await new Promise((resolve, reject) => {
+    get(new URL("/api/health", base), { ca: certificate,
+      signal: AbortSignal.any([target.signal, AbortSignal.timeout(5000)]),
+      headers: { "X-BeautyLedger-Test-Launch": target.launch } }, resolve)
+      .on("error", reject);
+  });
+  assert.equal(response.statusCode, 200, "The isolated test application failed its database health check.");
+  let body = "";
+  for await (const chunk of response) body += chunk.toString("utf8");
+  const health = JSON.parse(body);
+  assert.ok(health.mode === "WORK_LEDGER" && health.environment === "work-test" &&
+    health.browser_launch === target.launch && /^[0-9a-f]{64}$/.test(health.test_run),
+  "Refusing to run smoke tests against a different work-test instance.");
+  target.signal.throwIfAborted();
+  return { certificate: new X509Certificate(certificate), run: health.test_run, signal: target.signal };
+}
+
+async function poll(read, description, signal) {
   for (let attempt = 0; attempt < 100; attempt++) {
+    signal?.throwIfAborted();
     const result = await read();
+    signal?.throwIfAborted();
     if (result) return result;
-    await delay(50);
+    await delay(50, undefined, { signal });
   }
   throw new Error("Timed out waiting for " + description);
 }
 
-async function connect(target) {
-  const socket = new WebSocket(target);
+async function connect(address, owner) {
+  owner?.throwIfAborted();
+  const socket = new WebSocket(address);
   const ready = new Promise((resolve, reject) => {
     socket.addEventListener("open", resolve, { once: true });
     socket.addEventListener("error", reject, { once: true });
   });
-  const signal = AbortSignal.timeout(5000);
+  const timeout = AbortSignal.timeout(5000);
+  const signal = owner ? AbortSignal.any([owner, timeout]) : timeout;
   try {
     await Promise.race([ready, new Promise((_, reject) => {
       signal.addEventListener("abort", () => reject(signal.reason), { once: true });
@@ -49,16 +121,16 @@ async function connect(target) {
   return socket;
 }
 
-async function browserScenario(executable, width, height, touch) {
+async function browserScenario(executable, width, height, touch, target) {
+  target?.signal.throwIfAborted();
   assert.ok(existsSync(executable), "Browser missing: " + executable);
-  const temp = tmpdir();
+  const temp = await realpath(tmpdir());
   const profile = await mkdtemp(join(temp, "beautyledger-phase1-"));
   const args = ["--headless=new", "--remote-debugging-port=0", "--no-first-run",
     "--no-default-browser-check", "--disable-background-networking", "--disable-extensions",
     "--disable-sync", "--disable-gpu", "--no-proxy-server", "--user-data-dir=" + profile];
   if (work) {
-    const certificate = new X509Certificate(await readFile(process.env.BL1_WEB_CERT));
-    const spki = certificate.publicKey.export({ type: "spki", format: "der" });
+    const spki = target.certificate.publicKey.export({ type: "spki", format: "der" });
     args.push("--ignore-certificate-errors-spki-list=" + createHash("sha256").update(spki).digest("base64"));
   }
   if (process.env.BL1_TEST_NESTED_SANDBOX === "1") args.push("--no-sandbox");
@@ -74,11 +146,12 @@ async function browserScenario(executable, width, height, touch) {
       const content = await readFile(join(profile, "DevToolsActivePort"), "utf8").catch(() => "");
       const [number, path] = content.trim().split(/\r?\n/);
       return /^\d+$/.test(number) && path?.startsWith("/devtools/browser/") ? number : null;
-    }, "the browser debugger port");
+    }, "the browser debugger port", target?.signal);
+    const timeout = AbortSignal.timeout(5000);
     const targets = await (await fetch("http://127.0.0.1:" + port + "/json/list",
-                                       { signal: AbortSignal.timeout(5000) })).json();
+      { signal: target ? AbortSignal.any([target.signal, timeout]) : timeout })).json();
     socket = await connect(targets.find(item => item.type === "page" && item.url === "about:blank")
-                                  .webSocketDebuggerUrl);
+                                  .webSocketDebuggerUrl, target?.signal);
     const pending = new Map();
     const requests = [];
     const errors = [];
@@ -97,13 +170,24 @@ async function browserScenario(executable, width, height, touch) {
     };
 
     function command(method, params = {}) {
+      target?.signal.throwIfAborted();
       return new Promise((resolve, reject) => {
         const id = ++messageId;
-        const timeout = setTimeout(() => {
+        function fail(error) {
+          clearTimeout(timeout);
           pending.delete(id);
-          reject(new Error("Browser command timed out: " + method));
+          target?.signal.removeEventListener("abort", abort);
+          reject(error);
+        }
+        const abort = () => fail(target.signal.reason);
+        const timeout = setTimeout(() => {
+          fail(new Error("Browser command timed out: " + method));
         }, 5000);
-        pending.set(id, { resolve, reject, timeout });
+        pending.set(id, { resolve(value) {
+          target?.signal.removeEventListener("abort", abort);
+          resolve(value);
+        }, reject: fail, timeout });
+        target?.signal.addEventListener("abort", abort, { once: true });
         socket.send(JSON.stringify({ id, method, params }));
       });
     }
@@ -123,7 +207,7 @@ async function browserScenario(executable, width, height, touch) {
     }
 
     function waitFor(expression) {
-      return poll(() => evaluate(expression), expression);
+      return poll(() => evaluate(expression), expression, target?.signal);
     }
 
     async function click(selector) {
@@ -164,12 +248,14 @@ async function browserScenario(executable, width, height, touch) {
     await command("Runtime.enable");
     await command("Network.enable");
     await command("Network.setCacheDisabled", { cacheDisabled: true });
+    if (work) await command("Network.setExtraHTTPHeaders", { headers: { "X-BeautyLedger-Test-Run": target.run } });
     await command("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: touch });
     if (touch) await command("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 5 });
     const navigation = await command("Page.navigate", { url: base.href });
     assert.equal(navigation.errorText, undefined, JSON.stringify(navigation));
     await waitFor(visible("#login-page"));
     if (work) {
+      assert.ok(await evaluate("location.origin") === base.origin, "Unexpected browser test origin.");
       const amount = `${width}.${executable === chrome ? "83" : "27"}`;
       const finalAmount = amount.replace(/\d$/, "9");
       await login("demo-jc-01", accounts["demo-jc-01"]);
@@ -295,27 +381,37 @@ async function browserScenario(executable, width, height, touch) {
     assert.ok(requests.every(url => new URL(url).origin === base.origin));
     assert.deepEqual(errors, []);
     const browser = await command("Browser.getVersion");
+    target?.signal.throwIfAborted();
     console.log(JSON.stringify({ browser: browser.product, viewport: [width, height],
                                  touch, layout: originalStyles, api: "PASS", result: "PASS" }));
   } finally {
     if (socket) socket.close();
     if (child.exitCode === null) child.kill();
     assert.equal(dirname(profile), temp);
+    assert.equal(await realpath(profile), profile);
     await rm(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 250 });
   }
 }
 
 (async () => {
-  if (!work) {
-    const status = await fetch(new URL("/api/health", base), { signal: AbortSignal.timeout(5000) });
-    assert.equal((await status.json()).mode, "TEST_ONLY");
-  }
-  const viewports = {desktop:[edge,1440,900,false], tablet:[edge,768,1024,true],
-                     ...(work && {edgePhone:[edge,390,844,true]}), chromePhone:[chrome,390,844,true]};
-  const requested = process.argv[4];
-  if (requested) assert.ok(Object.hasOwn(viewports, requested));
-  for (const [name, configuration] of Object.entries(viewports)) {
-    if (!requested || requested === name) await browserScenario(...configuration);
+  const owned = work ? startWorkTarget() : undefined;
+  try {
+    const target = owned ? await verifyWorkTarget(owned) : undefined;
+    if (work) console.log("INSTANCE_SAFETY_PRECHECK=PASS");
+    if (work && process.argv[4] === "--precheck") return;
+    if (!work) {
+      const status = await fetch(new URL("/api/health", base), { signal: AbortSignal.timeout(5000) });
+      assert.equal((await status.json()).mode, "TEST_ONLY");
+    }
+    const viewports = {desktop:[edge,1440,900,false], tablet:[edge,768,1024,true],
+                       ...(work && {edgePhone:[edge,390,844,true]}), chromePhone:[chrome,390,844,true]};
+    const requested = process.argv[4];
+    if (requested) assert.ok(Object.hasOwn(viewports, requested));
+    for (const [name, configuration] of Object.entries(viewports)) {
+      if (!requested || requested === name) await browserScenario(...configuration, target);
+    }
+  } finally {
+    await owned?.stop();
   }
 })().catch(error => {
   let message = String(error.stack || error);

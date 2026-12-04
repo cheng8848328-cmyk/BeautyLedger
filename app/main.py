@@ -4,6 +4,7 @@ import json
 import logging
 import os
 from pathlib import Path
+from secrets import token_hex
 from typing import Annotated
 from uuid import uuid4
 
@@ -17,9 +18,11 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .config import MODE, Settings
 from .auth import COOKIE_NAME, TestAccount, TestSessions
-from .work_db import MODE as WORK_MODE, DatabaseUnavailable, WorkSettings, work_transaction
+from .work_db import MODE as WORK_MODE, TEST_ENV, DatabaseUnavailable, WorkSettings, work_transaction
 
 APP_DIR = Path(__file__).resolve().parent
+TEST_RUN_HEADER = "x-beautyledger-test-run"
+TEST_LAUNCH_HEADER = "x-beautyledger-test-launch"
 FIRST_YEAR, LAST_YEAR, DEFAULT_YEAR, DEFAULT_MONTH = 2024, 2032, 2026, 11
 ERROR_CODES = {
     400: "INVALID_REQUEST",
@@ -42,17 +45,21 @@ class Login(BaseModel):
     password: Annotated[str, StringConstraints(min_length=1, max_length=128)]
 
 
-def create_app(settings: Settings | WorkSettings | None = None) -> FastAPI:
+def create_app(settings: Settings | WorkSettings | None = None, *, browser_launch=None) -> FastAPI:
     if settings is None:
         settings = (WorkSettings.from_environ() if os.environ.get("BL1_ENV") in {"work-development", "work-test"}
                     else Settings.from_environ())
     work = isinstance(settings, WorkSettings)
     mode = WORK_MODE if work else MODE
+    test_run = token_hex(32) if work and settings.environment == TEST_ENV else None
+    if browser_launch is not None and test_run is None:
+        raise ValueError("Browser test launches require work-test.")
 
     # Uvicorn's output handler also handles local HTTP diagnostics.
     logger = logging.getLogger("uvicorn.error").getChild("beautyledger.phase1")
     app = FastAPI(title=f"BeautyLedger Phase 1 · {mode}", version="0.1.0",
                   docs_url=None, redoc_url=None, openapi_url=None)
+    app.state.work_test_run = test_run
     hosts = ["127.0.0.1", "localhost"]
     if settings.environment == "test":
         hosts.append("testserver")
@@ -71,7 +78,12 @@ def create_app(settings: Settings | WorkSettings | None = None) -> FastAPI:
     async def request_diagnostics(request: Request, call_next: Callable) -> Response:
         request.state.request_id = uuid4().hex
         try:
-            if work and str(request.base_url).rstrip("/") != settings.origin:
+            run = request.headers.getlist(TEST_RUN_HEADER)
+            test_write = test_run is not None and request.method not in {"GET", "HEAD", "OPTIONS"}
+            if ((run or test_write) and (test_run is None or run != [test_run])
+                    or (test_run is None and TEST_LAUNCH_HEADER in request.headers)):
+                response = error_response(request, 403, "TEST_INSTANCE_MISMATCH")
+            elif work and str(request.base_url).rstrip("/") != settings.origin:
                 response = error_response(request, 400, "INVALID_REQUEST")
             else:
                 response = await call_next(request)
@@ -112,11 +124,14 @@ def create_app(settings: Settings | WorkSettings | None = None) -> FastAPI:
         return FileResponse(APP_DIR / "static" / "index.html", media_type="text/html")
 
     @app.get("/api/health")
-    def health() -> dict:
+    def health(request: Request) -> dict:
         if work:
             with work_transaction(settings):
                 pass
-        return {"mode": mode, "status": "ok", "environment": settings.environment}
+        result = {"mode": mode, "status": "ok", "environment": settings.environment}
+        if browser_launch is not None and request.headers.getlist(TEST_LAUNCH_HEADER) == [browser_launch]:
+            result.update(browser_launch=browser_launch, test_run=test_run)
+        return result
 
     if work:
         from .work_auth import register_work_auth
