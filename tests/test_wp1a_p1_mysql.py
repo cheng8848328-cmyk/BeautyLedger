@@ -2,7 +2,7 @@
 
 from app.work_db import DatabaseUnavailable, synthetic_test_transaction
 from test_work_ledger import BASE, DAY, OTHER, STORE
-from test_wp1a_mysql import AssignmentFixture, REASON, access_path
+from test_wp1a_mysql import AssignmentFixture, REASON, access_path, membership_change
 
 
 async def store_ids(client):
@@ -21,7 +21,7 @@ class PrimaryResolutionTests(AssignmentFixture):
         return owner, path, alternative
 
     async def assert_confirmation_required(self, owner, path, active):
-        response = await self.post(owner, path, {**REASON, "active": active})
+        response = await self.post(owner, path, membership_change(active))
         self.assertEqual(response.status_code, 409)
         self.assertEqual(response.json()["error"]["code"], "PRIMARY_STORE_CONFIRMATION_REQUIRED")
 
@@ -62,7 +62,7 @@ class PrimaryResolutionTests(AssignmentFixture):
         owner, primary, alternate = await self.confirm_current_with_alternative(alternative_active=True)
         employee = await self.signed()
         self.assertEqual(await store_ids(employee), [STORE])
-        self.assertEqual((await self.post(owner, primary, {**REASON, "active": False})).status_code, 200)
+        self.assertEqual((await self.post(owner, primary, membership_change(False))).status_code, 200)
         self.assertEqual((await employee.get("/api/auth/session")).status_code, 401)
         signed_after = await self.signed()
         self.assertEqual(await store_ids(signed_after), [])
@@ -72,10 +72,10 @@ class PrimaryResolutionTests(AssignmentFixture):
 
     async def test_restore_current_assignment_with_another_active_membership(self):
         owner, primary, alternate = await self.confirm_current_with_alternative(alternative_active=True)
-        self.assertEqual((await self.post(owner, primary, {**REASON, "active": False})).status_code, 200)
+        self.assertEqual((await self.post(owner, primary, membership_change(False))).status_code, 200)
         suspended_session = await self.signed()
         self.assertEqual(await store_ids(suspended_session), [])
-        self.assertEqual((await self.post(owner, primary, {**REASON, "active": True})).status_code, 200)
+        self.assertEqual((await self.post(owner, primary, membership_change(True))).status_code, 200)
         self.assertEqual((await suspended_session.get("/api/auth/session")).status_code, 401)
         restored = await self.signed()
         self.assertEqual(await store_ids(restored), [STORE])
@@ -85,9 +85,9 @@ class PrimaryResolutionTests(AssignmentFixture):
     async def test_restore_nonassignment_membership_is_rejected(self):
         owner, primary, alternate = await self.confirm_current_with_alternative(alternative_active=False)
         nonprimary = access_path(OTHER, alternate)
-        self.assertEqual((await self.post(owner, nonprimary, {**REASON, "active": True})).status_code, 409)
-        self.assertEqual((await self.post(owner, primary, {**REASON, "active": False})).status_code, 200)
-        self.assertEqual((await self.post(owner, nonprimary, {**REASON, "active": True})).status_code, 409)
+        self.assertEqual((await self.post(owner, nonprimary, membership_change(True))).status_code, 409)
+        self.assertEqual((await self.post(owner, primary, membership_change(False))).status_code, 200)
+        self.assertEqual((await self.post(owner, nonprimary, membership_change(True))).status_code, 409)
         self.assertEqual((await self.post(owner, nonprimary + "/primary", REASON)).status_code, 409)
         self.assertEqual(self.read("SELECT active FROM store_memberships WHERE id=%s", (alternate,)), [{"active": 0}])
         self.assertEqual(await store_ids(await self.signed()), [])
@@ -101,10 +101,12 @@ class PrimaryResolutionTests(AssignmentFixture):
         selected = access_path(OTHER, alternate)
         original = self.subject()["id"]
         self.assertEqual((await self.post(owner, selected + "/primary", REASON)).status_code, 200)
-        self.assertEqual(await store_ids(employee), [OTHER])
-        self.assertEqual((await employee.get(BASE, params={"day": DAY})).status_code, 404)
-        self.assertEqual((await employee.get(f"/api/work/stores/{OTHER}/options")).status_code, 200)
-        self.assertEqual((await self.post(owner, access_path(STORE, original), {**REASON, "active": True})).status_code, 409)
+        self.assertEqual((await employee.get("/api/auth/session")).status_code, 401)
+        fresh = await self.signed()
+        self.assertEqual(await store_ids(fresh), [OTHER])
+        self.assertEqual((await fresh.get(BASE, params={"day": DAY})).status_code, 404)
+        self.assertEqual((await fresh.get(f"/api/work/stores/{OTHER}/options")).status_code, 200)
+        self.assertEqual((await self.post(owner, access_path(STORE, original), membership_change(True))).status_code, 409)
         self.assertEqual(self.read("SELECT membership_id,store_id FROM employment_assignments"),
                          [{"membership_id": alternate, "store_id": OTHER}])
         self.assertEqual(self.read("SELECT active FROM store_memberships WHERE id IN (%s,%s) ORDER BY id",
@@ -118,7 +120,7 @@ class PrimaryResolutionTests(AssignmentFixture):
         self.assertEqual((await self.post(owner, path + "/primary", REASON)).status_code, 200)
         self.assertEqual(self.read("SELECT active FROM store_memberships WHERE id=%s", (alternate,)), [{"active": 0}])
         self.assertEqual(await store_ids(employee), [])
-        self.assertEqual((await self.post(owner, path, {**REASON, "active": True})).status_code, 200)
+        self.assertEqual((await self.post(owner, path, membership_change(True))).status_code, 200)
         self.assertEqual((await employee.get("/api/auth/session")).status_code, 401)
         self.assertEqual(await store_ids(await self.signed()), [OTHER])
 
@@ -127,9 +129,9 @@ class PrimaryResolutionTests(AssignmentFixture):
         employee = await self.signed()
         path = access_path(STORE, self.subject()["id"])
         self.assertEqual(await store_ids(employee), [STORE])
-        self.assertEqual((await self.post(owner, path, {**REASON, "active": False})).status_code, 200)
+        self.assertEqual((await self.post(owner, path, membership_change(False))).status_code, 200)
         self.assertEqual((await employee.get("/api/auth/session")).status_code, 401)
-        self.assertEqual((await self.post(owner, path, {**REASON, "active": True})).status_code, 200)
+        self.assertEqual((await self.post(owner, path, membership_change(True))).status_code, 200)
         self.assertEqual(await store_ids(await self.signed()), [STORE])
         self.assertFalse(self.read("SELECT membership_id FROM employment_assignments"))
 
@@ -150,8 +152,8 @@ class AssignmentEvidenceTests(AssignmentFixture):
         self.assertFalse(current["can_confirm_primary"])
         path = access_path(STORE, active)
         self.assertEqual((await self.post(owner, path + "/primary", REASON)).status_code, 200)
-        self.assertEqual((await self.post(owner, path, {**REASON, "active": False})).status_code, 200)
-        self.assertEqual((await self.post(owner, path, {**REASON, "active": True})).status_code, 200)
+        self.assertEqual((await self.post(owner, path, membership_change(False))).status_code, 200)
+        self.assertEqual((await self.post(owner, path, membership_change(True))).status_code, 200)
         current = self.read("""SELECT confirmed_at,effective_from,start_basis FROM employment_assignments
             WHERE membership_id=%s""", (active,))[0]
         self.assertIsNotNone(current["confirmed_at"])

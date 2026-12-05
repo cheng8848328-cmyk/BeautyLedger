@@ -29,6 +29,8 @@ python -B -m unittest discover -s tests
 
 整套测试会清理合成记录。测试类预检两套账号的连接及迁移状态，清理和写入前在同一连接重新验证 TLS、库名、服务器 UUID、端口、实际账号及隔离标记。离线可分别运行 `python -B -m unittest discover -s tests -p test_api.py` 和 `python -B -m unittest discover -s tests -p 'test_wp10a*.py'`。
 
+WP1b-1 的运行账号仅增加 `users.enabled` 列的 `UPDATE` 权限。合成测试运行器会设置该权限。账号停复和门店撤权使用目标账号行锁，将状态更新、会话删除、追加审计和请求回执放在同一事务。账号恢复保留现有门店授权和任职。门店启停和账号停复请求都需携带独立的 `request_key`，让服务端拒绝已处理请求的重放。角色和凭据没有正式变更入口，后续任何获批的变更入口必须沿用账号锁及同事务会话撤销。
+
 复验原有 MySQL 回归、浏览器实例预检、恢复和并发保护时，可以让仓库内的运行器启动并清除一个全新的合成实例。命令需要本机已有的 MySQL 8.4、OpenSSL 和 Node.js，使用临时数据目录和临时凭据。
 
 ```powershell

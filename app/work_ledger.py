@@ -9,7 +9,10 @@ from typing import Annotated
 from fastapi import Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, StringConstraints, field_validator
 
-from .work_auth import CURRENT_PRIMARY_ASSIGNMENT, HAS_ASSIGNMENT_HISTORY, require_origin, require_store, resolve, staff_at
+from .work_auth import (
+    CURRENT_PRIMARY_ASSIGNMENT, HAS_ASSIGNMENT_HISTORY, memberships, require_origin,
+    require_store, resolve, revoke_all_sessions, staff_at,
+)
 from .work_db import MODE, work_transaction
 
 
@@ -63,16 +66,24 @@ class AccessReason(BaseModel):
     reason: Annotated[str, StringConstraints(min_length=1,max_length=240)]
 
 
-class ChangeMembership(AccessReason):
+class AccessCommand(AccessReason):
+    request_key: WorkID
+
+
+class ChangeMembership(AccessCommand):
     active: bool = Field(strict=True)
 
 
+class ChangeAccount(AccessCommand):
+    enabled: bool = Field(strict=True)
+
+
 def lock_managed_membership(cursor, store, identifier):
-    # Take the account's memberships in the same order across store commands.
-    # The runtime account has only read access to users.
+    # Take the target account before its memberships, as in session issuance
+    # and resolution. Keep the account locked through revocation and audit.
     cursor.execute("""SELECT u.id AS user_id,u.role,u.enabled,u.employee_id FROM users u
         WHERE u.id=(SELECT m.user_id FROM store_memberships m WHERE m.id=%s AND m.store_id=%s)
-        AND u.role IN ('employee','manager') FOR SHARE""", (identifier,store))
+        AND u.role IN ('employee','manager') FOR UPDATE""", (identifier,store))
     subject = cursor.fetchone()
     if subject is None:
         raise HTTPException(404)
@@ -158,6 +169,36 @@ def audit(cursor, actor, store, operation, before, after, reason, identifier=Non
         json.dumps(after, ensure_ascii=False), reason))
 
 
+def audit_revocation(cursor, actor, store, target, cause, reason, request_id):
+    count = revoke_all_sessions(cursor, target)
+    audit(cursor, actor, store, "session_revoke_all", {"user_id": target, "sessions": count},
+          {"user_id": target, "sessions": 0, "cause": cause, "request_id": request_id}, reason)
+    return count
+
+
+def reserve_command(cursor, actor, key, content):
+    digest = sha256(json.dumps(content, sort_keys=True).encode()).digest()
+    cursor.execute("""INSERT INTO record_requests(actor_id,request_key,request_hash) VALUES (%s,%s,%s)
+        ON DUPLICATE KEY UPDATE receipt=receipt""", (actor.id,key,digest))
+    cursor.execute("SELECT request_hash,receipt FROM record_requests WHERE actor_id=%s AND request_key=%s FOR UPDATE",
+                   (actor.id,key))
+    command = cursor.fetchone()
+    if command["request_hash"] != digest:
+        raise HTTPException(409)
+    return command["receipt"]
+
+
+def save_receipt(cursor, actor, key, result):
+    cursor.execute("UPDATE record_requests SET receipt=%s WHERE actor_id=%s AND request_key=%s",
+                   (json.dumps(result,ensure_ascii=False),actor.id,key))
+
+
+def reserve_access_command(cursor, actor, operation, store, identifier, body):
+    content = [operation, store, identifier, body.model_dump(exclude={"request_key"})]
+    if reserve_command(cursor, actor, body.request_key, content) is not None:
+        raise HTTPException(409)
+
+
 def draft_values(cursor, actor, store, body, before):
     if before and before["service_id"] == body.service_id:
         service = {"name": before["service_name"], "list_price_cents": before["original_price_cents"]}
@@ -178,22 +219,14 @@ def draft_values(cursor, actor, store, body, before):
 
 def write_record(settings, request, store, body, operation, identifier=None):
     with work_transaction(settings) as cursor:
-        actor = resolve(cursor, request, lock=True)
+        actor = resolve(cursor, request)
         member = require_store(cursor, actor, store, lock=True)
         if actor.role != "employee":
             raise HTTPException(403)
-        content = json.dumps([operation, store, member["membership_id"], identifier,
-                              body.model_dump(exclude={"request_key"})], sort_keys=True)
-        digest = sha256(content.encode()).digest()
-        cursor.execute("""INSERT INTO record_requests(actor_id,request_key,request_hash) VALUES (%s,%s,%s)
-            ON DUPLICATE KEY UPDATE receipt=receipt""", (actor.id,body.request_key,digest))
-        cursor.execute("SELECT request_hash,receipt FROM record_requests WHERE actor_id=%s AND request_key=%s FOR UPDATE",
-                       (actor.id,body.request_key))
-        replay = cursor.fetchone()
-        if replay["request_hash"] != digest:
-            raise HTTPException(409)
-        if replay["receipt"] is not None:
-            return json.loads(replay["receipt"])
+        content = [operation, store, member["membership_id"], identifier, body.model_dump(exclude={"request_key"})]
+        receipt = reserve_command(cursor, actor, body.request_key, content)
+        if receipt is not None:
+            return json.loads(receipt)
 
         before = record_for(cursor, store, identifier, actor, member, lock=True) if identifier else None
         if before and (before["status"] != "draft" or before["revision"] != body.revision):
@@ -220,8 +253,7 @@ def write_record(settings, request, store, body, operation, identifier=None):
         reasons = {"create_draft":"员工保存草稿", "edit_draft":"员工修改草稿", "submit":"员工提交审核"}
         audit(cursor,actor,store,operation,before,after,reasons[operation],identifier)
         result = {"mode": MODE, "record": after}
-        cursor.execute("UPDATE record_requests SET receipt=%s WHERE actor_id=%s AND request_key=%s",
-                       (json.dumps(result,ensure_ascii=False),actor.id,body.request_key))
+        save_receipt(cursor, actor, body.request_key, result)
         return result
 
 
@@ -277,25 +309,57 @@ def register_work_ledger(app, settings):
             require_store(cursor, actor, store)
             if actor.role != "owner":
                 raise HTTPException(403)
-            cursor.execute(f"""SELECT m.id,u.username,u.role,m.active,
+            cursor.execute(f"""SELECT m.id,u.username,u.role,m.active,u.enabled AS account_enabled,
+                NOT EXISTS (SELECT 1 FROM store_memberships scope WHERE scope.user_id=u.id
+                    AND NOT EXISTS (SELECT 1 FROM store_memberships owned
+                        WHERE owned.user_id=%s AND owned.store_id=scope.store_id AND owned.active=1)) AS can_manage_account,
                 (a.membership_id IS NOT NULL AND {CURRENT_PRIMARY_ASSIGNMENT}) AS primary_confirmed,
                 (u.role='employee' AND u.enabled=1 AND NOT {HAS_ASSIGNMENT_HISTORY}) AS can_confirm_primary
                 FROM store_memberships m JOIN users u ON u.id=m.user_id
                 LEFT JOIN employment_assignments a ON a.membership_id=m.id AND a.employee_id=u.employee_id
-                WHERE m.store_id=%s AND u.role IN ('employee','manager') ORDER BY u.username,m.id""", (store,))
+                WHERE m.store_id=%s AND u.role IN ('employee','manager') ORDER BY u.username,m.id""", (actor.id,store))
             return {"mode": MODE, "memberships": [
                 {**row, "primary_confirmed": bool(row["primary_confirmed"]),
-                 "can_confirm_primary": bool(row["can_confirm_primary"])} for row in cursor.fetchall()
+                 "can_confirm_primary": bool(row["can_confirm_primary"]),
+                 "account_enabled": bool(row["account_enabled"]),
+                 "can_manage_account": bool(row["can_manage_account"])} for row in cursor.fetchall()
             ]}
+
+    @app.post("/api/work/stores/{store}/memberships/{identifier}/account", dependencies=[Depends(require_origin)])
+    def change_account(store: Slug, identifier: int, body: ChangeAccount, request: Request):
+        with work_transaction(settings) as cursor:
+            actor = resolve(cursor, request)
+            if actor.role != "owner":
+                raise HTTPException(403)
+            owned_stores = {row["id"] for row in memberships(cursor, actor, lock=True)}
+            if store not in owned_stores:
+                raise HTTPException(404)
+            member, locked = lock_managed_membership(cursor, store, identifier)
+            if any(item["store_id"] not in owned_stores for item in locked):
+                raise HTTPException(404)
+            reserve_access_command(cursor, actor, "account", store, identifier, body)
+            was_enabled = bool(member["enabled"])
+            if body.enabled != was_enabled:
+                target = member["user_id"]
+                operation = "account_enable" if body.enabled else "account_disable"
+                request_id = request.state.request_id
+                cursor.execute("UPDATE users SET enabled=%s WHERE id=%s", (body.enabled,target))
+                count = audit_revocation(cursor, actor, store, target, operation, body.reason, request_id)
+                audit(cursor, actor, store, operation, {"user_id": target, "enabled": was_enabled},
+                      {"user_id": target, "enabled": body.enabled, "sessions_revoked": count,
+                       "request_id": request_id, "request_key": body.request_key}, body.reason)
+            result = {"mode": MODE, "enabled": body.enabled}
+            save_receipt(cursor, actor, body.request_key, result)
+            return result
 
     @app.post("/api/work/stores/{store}/memberships/{identifier}/primary", dependencies=[Depends(require_origin)])
     def confirm_primary(store: Slug, identifier: int, body: AccessReason, request: Request):
         with work_transaction(settings) as cursor:
-            actor = resolve(cursor,request,lock=True)
+            actor = resolve(cursor,request)
             require_store(cursor,actor,store,lock=True)
             if actor.role != "owner":
                 raise HTTPException(403)
-            member, _ = lock_managed_membership(cursor,store,identifier)
+            member, locked = lock_managed_membership(cursor,store,identifier)
             if member["role"] != "employee" or not member["enabled"] or member["active"] not in (0, 1):
                 raise HTTPException(409)
             previous = open_primary_assignment(cursor,member["employee_id"])
@@ -317,16 +381,20 @@ def register_work_ledger(app, settings):
                        "confirmed_at":confirmed_at.replace(tzinfo=timezone.utc).isoformat(),
                        "effective_from":None,"start_basis":"LEGACY_UNKNOWN",
                        "primary_confirmed":True,"request_id":request.state.request_id},body.reason)
+                if member["active"] and len(locked) > 1:
+                    audit_revocation(cursor, actor, store, member["user_id"], "confirm_primary_store",
+                                     body.reason, request.state.request_id)
             return {"mode": MODE, "primary_confirmed": True}
 
     @app.post("/api/work/stores/{store}/memberships/{identifier}", dependencies=[Depends(require_origin)])
     def change_membership(store: Slug, identifier: int, body: ChangeMembership, request: Request):
         with work_transaction(settings) as cursor:
-            actor = resolve(cursor,request,lock=True)
+            actor = resolve(cursor,request)
             require_store(cursor,actor,store,lock=True)
             if actor.role != "owner":
                 raise HTTPException(403)
             member, locked = lock_managed_membership(cursor,store,identifier)
+            reserve_access_command(cursor, actor, "permission_change", store, identifier, body)
             if member["role"] == "employee":
                 require_employee_access_change(cursor, member, locked, active=body.active)
             before = bool(member["active"])
@@ -334,11 +402,13 @@ def register_work_ledger(app, settings):
                 if body.active:
                     require_membership_restore(member,locked)
                 cursor.execute("UPDATE store_memberships SET active=%s WHERE id=%s", (body.active,identifier))
-                after = {"membership":identifier,"active":body.active}
-                if member["role"] == "employee":
-                    cursor.execute("DELETE FROM staff_sessions WHERE user_id=%s", (member["user_id"],))
-                    after["sessions_revoked"] = cursor.rowcount
-                    after["request_id"] = request.state.request_id
-                audit(cursor,actor,store,"change_access",{"membership":identifier,"active":before},
-                      after,body.reason)
-            return {"mode": MODE, "active": body.active}
+                target = member["user_id"]
+                request_id = request.state.request_id
+                count = audit_revocation(cursor, actor, store, target, "permission_change", body.reason, request_id)
+                audit(cursor,actor,store,"permission_change",
+                      {"user_id": target, "membership": identifier, "active": before},
+                      {"user_id": target, "membership": identifier, "active": body.active,
+                       "sessions_revoked": count, "request_id": request_id, "request_key": body.request_key}, body.reason)
+            result = {"mode": MODE, "active": body.active}
+            save_receipt(cursor, actor, body.request_key, result)
+            return result

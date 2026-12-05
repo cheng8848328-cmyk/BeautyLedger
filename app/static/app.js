@@ -452,7 +452,7 @@ async function submitLogin(event) {
     await enter(profile);
   } catch (error) {
     errorMessage.textContent = withRequestId(
-      error.status === 401 ? (appMode === "WORK_LEDGER" ? "账号或密码不正确。" : "测试账号或密码不正确。")
+      error.status === 401 ? (appMode === "WORK_LEDGER" ? "无法登录。请核对账号和密码，或联系负责人。" : "测试账号或密码不正确。")
         : error.status === 429 ? "尝试次数过多，请稍后再试。" : "登录未完成。请检查本地服务后重试。",
       error
     );

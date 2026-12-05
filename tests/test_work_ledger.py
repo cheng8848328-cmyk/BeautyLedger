@@ -255,15 +255,18 @@ class WorkLedgerTests(WorkLedgerFixture):
         memberships = (await owner.get(path)).json()["memberships"]
         target = next(row for row in memberships if row["role"]=="manager")
         change = f"{path}/{target['id']}"
-        payload = {"active":False,"reason":"合成门店验收"}
+        payload = {"active":False,"reason":"合成门店验收","request_key":uuid4().hex}
         self.assertEqual((await self.post(manager,change,payload)).status_code,403)
         changed = await self.post(owner,change,payload)
         self.assertEqual(changed.status_code,200,changed.text)
-        self.assertEqual((await manager.get(BASE,params={"day":DAY})).status_code,404)
-        entry = self.read("SELECT role,operation,reason FROM record_audit_logs")
-        self.assertEqual(entry,[{"role":"owner","operation":"change_access","reason":"合成门店验收"}])
-        self.assertEqual((await self.post(owner,change,{**payload,"active":True})).status_code,200)
-        self.assertEqual((await manager.get(BASE,params={"day":DAY})).status_code,200)
+        self.assertEqual((await manager.get(BASE,params={"day":DAY})).status_code,401)
+        entry = self.read("SELECT role,operation,reason FROM record_audit_logs WHERE operation='permission_change'")
+        self.assertEqual(entry,[{"role":"owner","operation":"permission_change","reason":"合成门店验收"}])
+        restored = {**payload,"active":True,"request_key":uuid4().hex}
+        self.assertEqual((await self.post(owner,change,restored)).status_code,200)
+        self.assertEqual((await manager.get(BASE,params={"day":DAY})).status_code,401)
+        fresh = await self.signed("demo-manager")
+        self.assertEqual((await fresh.get(BASE,params={"day":DAY})).status_code,200)
 
     async def test_connection_failure_is_sanitized(self):
         with patch("app.work_db.connect",side_effect=pymysql.OperationalError(2003,"PRIVATE_SENTINEL")):

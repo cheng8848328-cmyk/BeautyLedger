@@ -3,6 +3,7 @@
 import asyncio
 import json
 from unittest.mock import patch
+from uuid import uuid4
 
 from app.work_db import DatabaseUnavailable, synthetic_test_transaction
 from test_work_ledger import BASE, DAY, OTHER, STORE, WorkLedgerFixture
@@ -14,6 +15,10 @@ REASON = {"reason": "合成验收，核对现有主店"}
 
 def access_path(store, identifier):
     return f"/api/work/stores/{store}/memberships/{identifier}"
+
+
+def membership_change(active):
+    return {**REASON, "active": active, "request_key": uuid4().hex}
 
 
 class AssignmentFixture(WorkLedgerFixture):
@@ -141,15 +146,15 @@ class PrimaryAssignmentTests(AssignmentFixture):
         primary = access_path(STORE, self.subject()["id"])
         alternate = access_path(OTHER, other)
         self.assertEqual((await self.post(owner, primary + "/primary", REASON)).status_code, 200)
-        self.assertEqual((await self.post(owner, alternate, {**REASON, "active": True})).status_code, 409)
-        self.assertEqual((await self.post(owner, primary, {**REASON, "active": False})).status_code, 200)
+        self.assertEqual((await self.post(owner, alternate, membership_change(True))).status_code, 409)
+        self.assertEqual((await self.post(owner, primary, membership_change(False))).status_code, 200)
         self.assertEqual((await employee.get("/api/auth/session")).status_code, 401)
         self.assertEqual((await employee.get(prior_detail)).status_code, 401)
         self.assertEqual((await self.post(employee, BASE, self.row())).status_code, 401)
         suspended_login = await self.signed()
         self.assertEqual((await suspended_login.get("/api/stores")).json()["stores"], [])
-        self.assertEqual((await self.post(owner, alternate, {**REASON, "active": True})).status_code, 409)
-        self.assertEqual((await self.post(owner, primary, {**REASON, "active": True})).status_code, 200)
+        self.assertEqual((await self.post(owner, alternate, membership_change(True))).status_code, 409)
+        self.assertEqual((await self.post(owner, primary, membership_change(True))).status_code, 200)
         self.assertEqual((await employee.get(prior_detail)).status_code, 401)
         self.assertEqual((await suspended_login.get("/api/auth/session")).status_code, 401)
         self.assertEqual((await (await self.signed()).get(prior_detail)).status_code, 200)
@@ -161,10 +166,10 @@ class PrimaryAssignmentTests(AssignmentFixture):
         other = self.alternative()
         owner = await self.signed("demo-owner")
         primary = access_path(STORE, self.subject()["id"])
-        stopped = await self.post(owner, primary, {**REASON, "active": False})
+        stopped = await self.post(owner, primary, membership_change(False))
         self.assertEqual(stopped.status_code, 409)
         self.assertEqual(stopped.json()["error"]["code"], "PRIMARY_STORE_CONFIRMATION_REQUIRED")
-        rejected = await self.post(owner, access_path(OTHER, other), {**REASON, "active": True})
+        rejected = await self.post(owner, access_path(OTHER, other), membership_change(True))
         self.assertEqual(rejected.status_code, 409)
         self.assertEqual(self.read("SELECT id FROM store_memberships WHERE user_id=%s AND active=1",
                                    (self.subject()["user_id"],)), [{"id": self.subject()["id"]}])
@@ -214,7 +219,7 @@ class PrimaryAssignmentTests(AssignmentFixture):
         path = access_path(STORE, self.subject()["id"])
         self.assertEqual((await self.post(owner, path + "/primary", REASON)).status_code, 200)
         with patch("app.work_ledger.audit", side_effect=RuntimeError("Synthetic audit failure")):
-            self.assertEqual((await self.post(owner, path, {**REASON, "active": False})).status_code, 500)
+            self.assertEqual((await self.post(owner, path, membership_change(False))).status_code, 500)
         self.assertEqual((await employee.get("/api/auth/session")).status_code, 200)
         self.assertEqual((await employee.get(f"/api/work/stores/{STORE}/options")).status_code, 200)
         self.assertEqual(self.read("SELECT operation FROM record_audit_logs"), [{"operation":"confirm_primary_store"}])

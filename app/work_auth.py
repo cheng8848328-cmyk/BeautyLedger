@@ -18,6 +18,7 @@ COOKIE = "__Host-bl1-work"
 WINDOW = 300
 HASH_SLOTS = BoundedSemaphore(4)
 TOKEN = re.compile(r"[A-Za-z0-9_-]{43}")
+WORK_ROLES = ("owner", "manager", "employee")
 # A legacy confirmation takes effect now for access while its original start stays unknown.
 CURRENT_PRIMARY_ASSIGNMENT = """a.effective_to IS NULL AND a.confirmed_at<=UTC_TIMESTAMP(6)
     AND (a.start_basis='LEGACY_UNKNOWN' OR a.effective_from<=UTC_TIMESTAMP(6))"""
@@ -53,17 +54,33 @@ def token_hash(token):
     return sha256(token.encode("ascii")).digest() if token and TOKEN.fullmatch(token) else None
 
 
-def resolve(cursor, request, *, lock=False):
+def resolve(cursor, request):
     token = token_hash(request.cookies.get(COOKIE))
     if token is None:
         raise HTTPException(401)
-    cursor.execute("""SELECT u.id,u.username,u.role,u.employee_id FROM staff_sessions s
-        JOIN users u ON u.id=s.user_id WHERE s.token_hash=%s AND s.expires_at>%s AND u.enabled=1"""
-        + (" FOR SHARE" if lock else ""), (token, int(time())))
+    # The first lookup is only an identity hint. Acquire the account lock before
+    # validating the session, in the same order as issuance and revocation.
+    cursor.execute("SELECT user_id FROM staff_sessions WHERE token_hash=%s", (token,))
+    candidate = cursor.fetchone()
+    if candidate is None:
+        raise HTTPException(401)
+    cursor.execute("""SELECT id,username,role,employee_id FROM users
+        WHERE id=%s AND enabled=1 FOR SHARE""", (candidate["user_id"],))
     row = cursor.fetchone()
-    if row is None:
+    if row is None or row["role"] not in WORK_ROLES:
+        raise HTTPException(401)
+    cursor.execute("""SELECT 1 FROM staff_sessions
+        WHERE token_hash=%s AND user_id=%s AND expires_at>%s FOR SHARE""",
+        (token, row["id"], int(time())))
+    if cursor.fetchone() is None:
         raise HTTPException(401)
     return Actor(**row)
+
+
+def revoke_all_sessions(cursor, user_id):
+    """Remove sessions while the caller holds the target account's write lock."""
+    cursor.execute("DELETE FROM staff_sessions WHERE user_id=%s", (user_id,))
+    return cursor.rowcount
 
 
 def memberships(cursor, actor, *, lock=False):
@@ -133,22 +150,17 @@ def register_work_auth(app, settings):
         if not matches or not candidate or not candidate["enabled"]:
             raise HTTPException(401, "INVALID_CREDENTIALS")
         token = secrets.token_urlsafe(32)
-        now = int(time())
         with work_transaction(settings) as cursor:
             cursor.execute("""SELECT id,username,role,employee_id FROM users WHERE id=%s AND enabled=1
                 AND password_hash=%s FOR SHARE""", (candidate["id"], supplied))
             row = cursor.fetchone()
-            if not row:
+            if not row or row["role"] not in WORK_ROLES:
                 raise HTTPException(401, "INVALID_CREDENTIALS")
-            if row["role"] == "employee":
-                # Serialize session issuance with suspension and restoration.
-                cursor.execute("""SELECT id FROM store_memberships FORCE INDEX (user_access)
-                    WHERE user_id=%s ORDER BY active,store_id,id FOR SHARE""", (row["id"],))
             old = token_hash(request.cookies.get(COOKIE))
             if old:
                 cursor.execute("DELETE FROM staff_sessions WHERE token_hash=%s", (old,))
             cursor.execute("INSERT INTO staff_sessions VALUES (%s,%s,%s)",
-                           (token_hash(token), row["id"], now + settings.session_seconds))
+                           (token_hash(token), row["id"], int(time()) + settings.session_seconds))
             cursor.execute("DELETE FROM login_limits WHERE attempt_key=%s", (limit_key,))
         response.set_cookie(COOKIE, token, max_age=settings.session_seconds, secure=True,
                             httponly=True, samesite="strict", path="/")

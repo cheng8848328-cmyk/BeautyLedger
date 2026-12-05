@@ -3,6 +3,7 @@
 const workLedger = (() => {
   let state = null;
   let navigation = 0;
+  const accessEnded = "当前无法继续使用。请重新登录，或联系负责人。";
   const form = () => byId("work-form");
   const money = number => {
     const digits = String(number).padStart(3, "0");
@@ -117,7 +118,7 @@ const workLedger = (() => {
         current.pending = null;
         notice(errorText(error));
       } else if (error.status === 401) {
-        showLogin("会话已结束。请用原账号登录以恢复这次操作。");
+        showLogin(accessEnded);
       } else {
         notice(current.pending ? "尚未确认操作结果。可重试上次操作，系统不会重复记工。" : errorText(error));
       }
@@ -183,7 +184,7 @@ const workLedger = (() => {
       }
     } catch (error) {
       if (current !== state) return;
-      if (error.status === 401) showLogin("会话已结束，请重新登录。");
+      if (error.status === 401) showLogin(accessEnded);
       else notice(errorText(error));
     }
   }
@@ -199,6 +200,7 @@ const workLedger = (() => {
       for (const member of memberships) {
         const line = addText(options,"form","","work-record");
         const status = [member.username, member.role === "manager" ? "店长" : "员工"];
+        if (!member.account_enabled) status.push("账号已停用");
         const canConfirm = member.can_confirm_primary;
         if (member.role === "manager" || member.primary_confirmed) {
           status.push(member.active ? "已授权" : "已停用");
@@ -213,26 +215,37 @@ const workLedger = (() => {
         input.maxLength = 240;
         const confirm = canConfirm ? addText(line,"button","确认主店","local-link") : null;
         const update = addText(line,"button",member.active ? "停用门店访问" : "恢复门店访问","local-link");
-        const actions = [confirm, update].filter(Boolean);
+        const account = member.can_manage_account
+          ? addText(line,"button",member.account_enabled ? "停用账号" : "恢复账号","local-link") : null;
+        const actions = [confirm, update, account].filter(Boolean);
         for (const action of actions) action.type = "submit";
         line.addEventListener("submit",async event => {
           event.preventDefault();
           if (state !== current) return;
           const confirming = confirm !== null && event.submitter === confirm;
-          const path = `${current.base}/memberships/${member.id}`;
+          const changingAccount = account !== null && event.submitter === account;
+          const path = `${current.base}/memberships/${member.id}`
+            + (confirming ? "/primary" : changingAccount ? "/account" : "");
           const payload = {reason:input.value};
-          if (!confirming) payload.active = !member.active;
+          if (!confirming) payload.request_key = crypto.randomUUID().replaceAll("-", "");
+          if (changingAccount) payload.enabled = !member.account_enabled;
+          else if (!confirming) payload.active = !member.active;
           for (const action of actions) action.disabled = true;
           try {
-            await api(confirming ? path + "/primary" : path, {method:"POST",body:payload});
+            await api(path, {method:"POST",body:payload});
             if (state !== current) return;
-            notice(confirming ? "已确认该员工的主店。" : "门店访问权限已更新。");
+            if (changingAccount) notice(payload.enabled ? "账号已恢复。请让对方重新登录。" : "账号已停用。");
+            else notice(confirming ? "已确认该员工的主店。" : "门店访问权限已更新。");
             await loadPermissions();
           } catch (error) {
             if (state === current) {
+              if (error.status === 401) {
+                showLogin(accessEnded);
+                return;
+              }
               const conflict = error.message === "PRIMARY_STORE_CONFIRMATION_REQUIRED"
                 ? "请先确认员工的主店，再更改门店访问。"
-                : "请核对员工当前的任职及账号状态。";
+                : "请刷新后核对当前的任职及账号状态。";
               notice(error.status === 409 ? conflict : errorText(error));
             }
           } finally {
@@ -240,7 +253,11 @@ const workLedger = (() => {
           }
         });
       }
-    } catch (error) { notice(errorText(error)); }
+    } catch (error) {
+      if (state !== current) return;
+      if (error.status === 401) showLogin(accessEnded);
+      else notice(errorText(error));
+    }
   }
 
   async function navigate(viewer,stores) {
@@ -295,7 +312,9 @@ const workLedger = (() => {
       if (state.pending) void send();
       if (viewer.management) await loadPermissions();
     } catch (error) {
-      if (navigation === sequence) notice(errorText(error));
+      if (navigation !== sequence) return;
+      if (error.status === 401) showLogin(accessEnded);
+      else notice(errorText(error));
     }
   }
 

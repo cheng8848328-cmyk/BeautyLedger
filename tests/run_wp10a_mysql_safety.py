@@ -214,6 +214,7 @@ class PrivateMySQL:
         with self.sql() as cursor:
             for table, grants in grants_by_table.items():
                 cursor.execute(f"GRANT {grants} ON {DATABASE}.{table} TO '{RUNTIME}'@'localhost'")
+            cursor.execute(f"GRANT UPDATE (enabled) ON {DATABASE}.users TO '{RUNTIME}'@'localhost'")
         if seed:
             work_seed.seed(operator, self.account_passwords)
 
@@ -556,6 +557,7 @@ def run_suite(db, name, suite):
 
 def run(db):
     from test_wp1a_p1_mysql import AssignmentEvidenceTests, PrimaryResolutionTests
+    from test_wp1b_mysql import AccountConcurrencyTests, AccountLifecycleTests, SessionRevocationTests
 
     db.reset(seed=True)
     existing = unittest.TestLoader().discover(str(PROJECT / "tests"), pattern="test_work_ledger.py")
@@ -572,6 +574,9 @@ def run(db):
     loader = unittest.TestLoader()
     resolution_ok = run_suite(db, "WP1A_P1_01_MYSQL", loader.loadTestsFromTestCase(PrimaryResolutionTests))
     evidence_ok = run_suite(db, "WP1A_P1_02_MYSQL", loader.loadTestsFromTestCase(AssignmentEvidenceTests))
+    lifecycle_ok = run_suite(db, "WP1B_ACCOUNT_MYSQL", loader.loadTestsFromTestCase(AccountLifecycleTests))
+    revocation_ok = run_suite(db, "WP1B_SESSION_MYSQL", loader.loadTestsFromTestCase(SessionRevocationTests))
+    concurrency_ok = run_suite(db, "WP1B_CONCURRENCY_MYSQL", loader.loadTestsFromTestCase(AccountConcurrencyTests))
     suite = unittest.TestLoader().loadTestsFromTestCase(MySQLSafetyTests)
     for test in suite:
         test.db = db
@@ -580,7 +585,8 @@ def run(db):
     for test in upgrade:
         test.db = db
     upgrade_ok = run_suite(db, "WP1A_MIGRATION", upgrade)
-    return all((regressions_ok, precheck_ok, primary_ok, resolution_ok, evidence_ok, safety_ok, upgrade_ok))
+    return all((regressions_ok, precheck_ok, primary_ok, resolution_ok, evidence_ok,
+                lifecycle_ok, revocation_ok, concurrency_ok, safety_ok, upgrade_ok))
 
 
 def main():
