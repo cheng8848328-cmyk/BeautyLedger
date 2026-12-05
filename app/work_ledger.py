@@ -9,7 +9,7 @@ from typing import Annotated
 from fastapi import Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, StringConstraints, field_validator
 
-from .work_auth import require_origin, require_store, resolve, staff_at
+from .work_auth import CURRENT_PRIMARY_ASSIGNMENT, HAS_ASSIGNMENT_HISTORY, require_origin, require_store, resolve, staff_at
 from .work_db import MODE, work_transaction
 
 
@@ -57,11 +57,67 @@ class SubmitDraft(Command):
     revision: Annotated[StrictInt, Field(ge=1, le=4294967294)]
 
 
-class ChangeMembership(BaseModel):
+class AccessReason(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
-    active: bool = Field(strict=True)
     reason: Annotated[str, StringConstraints(min_length=1,max_length=240)]
+
+
+class ChangeMembership(AccessReason):
+    active: bool = Field(strict=True)
+
+
+def lock_managed_membership(cursor, store, identifier):
+    # Take the account's memberships in the same order across store commands.
+    # The runtime account has only read access to users.
+    cursor.execute("""SELECT u.id AS user_id,u.role,u.enabled,u.employee_id FROM users u
+        WHERE u.id=(SELECT m.user_id FROM store_memberships m WHERE m.id=%s AND m.store_id=%s)
+        AND u.role IN ('employee','manager') FOR SHARE""", (identifier,store))
+    subject = cursor.fetchone()
+    if subject is None:
+        raise HTTPException(404)
+    cursor.execute("""SELECT id,store_id,active FROM store_memberships FORCE INDEX (user_access)
+        WHERE user_id=%s ORDER BY active,store_id,id FOR UPDATE""", (subject["user_id"],))
+    locked = cursor.fetchall()
+    member = next((item for item in locked if item["id"] == identifier and item["store_id"] == store), None)
+    if member is None:
+        raise HTTPException(404)
+    return {**subject, **member}, locked
+
+
+def open_primary_assignment(cursor, employee_id):
+    cursor.execute(f"""SELECT a.membership_id, ({CURRENT_PRIMARY_ASSIGNMENT}) AS is_current
+        FROM employment_assignments a WHERE a.open_employee_id=%s FOR SHARE""",
+        (employee_id,))
+    return cursor.fetchone()
+
+
+def has_assignment_history(cursor, employee_id):
+    cursor.execute("SELECT membership_id FROM employment_assignments WHERE employee_id=%s LIMIT 1 FOR SHARE",
+                   (employee_id,))
+    return cursor.fetchone() is not None
+
+
+def require_employee_access_change(cursor, member, locked, *, active):
+    primary = open_primary_assignment(cursor, member["employee_id"])
+    if primary:
+        if active and (primary["membership_id"] != member["id"] or not primary["is_current"]):
+            raise HTTPException(409)
+        return
+    if has_assignment_history(cursor, member["employee_id"]):
+        if active:
+            raise HTTPException(409)
+    elif len(locked) != 1:
+        raise HTTPException(409, "PRIMARY_STORE_CONFIRMATION_REQUIRED")
+
+
+def require_membership_restore(member, locked):
+    if not member["enabled"]:
+        raise HTTPException(409)
+    if member["role"] == "manager" and any(
+        item["active"] and item["store_id"] == member["store_id"] for item in locked
+    ):
+        raise HTTPException(409)
 
 
 def public_record(row):
@@ -221,9 +277,47 @@ def register_work_ledger(app, settings):
             require_store(cursor, actor, store)
             if actor.role != "owner":
                 raise HTTPException(403)
-            cursor.execute("""SELECT m.id,u.username,u.role,m.active FROM store_memberships m JOIN users u ON u.id=m.user_id
+            cursor.execute(f"""SELECT m.id,u.username,u.role,m.active,
+                (a.membership_id IS NOT NULL AND {CURRENT_PRIMARY_ASSIGNMENT}) AS primary_confirmed,
+                (u.role='employee' AND u.enabled=1 AND NOT {HAS_ASSIGNMENT_HISTORY}) AS can_confirm_primary
+                FROM store_memberships m JOIN users u ON u.id=m.user_id
+                LEFT JOIN employment_assignments a ON a.membership_id=m.id AND a.employee_id=u.employee_id
                 WHERE m.store_id=%s AND u.role IN ('employee','manager') ORDER BY u.username,m.id""", (store,))
-            return {"mode": MODE, "memberships": cursor.fetchall()}
+            return {"mode": MODE, "memberships": [
+                {**row, "primary_confirmed": bool(row["primary_confirmed"]),
+                 "can_confirm_primary": bool(row["can_confirm_primary"])} for row in cursor.fetchall()
+            ]}
+
+    @app.post("/api/work/stores/{store}/memberships/{identifier}/primary", dependencies=[Depends(require_origin)])
+    def confirm_primary(store: Slug, identifier: int, body: AccessReason, request: Request):
+        with work_transaction(settings) as cursor:
+            actor = resolve(cursor,request,lock=True)
+            require_store(cursor,actor,store,lock=True)
+            if actor.role != "owner":
+                raise HTTPException(403)
+            member, _ = lock_managed_membership(cursor,store,identifier)
+            if member["role"] != "employee" or not member["enabled"] or member["active"] not in (0, 1):
+                raise HTTPException(409)
+            previous = open_primary_assignment(cursor,member["employee_id"])
+            if previous:
+                if previous["membership_id"] != identifier or not previous["is_current"]:
+                    raise HTTPException(409)
+            else:
+                if has_assignment_history(cursor, member["employee_id"]):
+                    raise HTTPException(409)
+                cursor.execute("SELECT UTC_TIMESTAMP(6) AS confirmed_at")
+                confirmed_at = cursor.fetchone()["confirmed_at"]
+                cursor.execute("""INSERT INTO employment_assignments
+                    (membership_id,employee_id,user_id,store_id,confirmed_at,effective_from,start_basis,approved_by)
+                    VALUES (%s,%s,%s,%s,%s,NULL,'LEGACY_UNKNOWN',%s)""",
+                    (identifier,member["employee_id"],member["user_id"],store,confirmed_at,actor.id))
+                audit(cursor,actor,store,"confirm_primary_store",
+                      {"membership":identifier,"primary_confirmed":False},
+                      {"membership":identifier,"employee_id":member["employee_id"],"store_id":store,
+                       "confirmed_at":confirmed_at.replace(tzinfo=timezone.utc).isoformat(),
+                       "effective_from":None,"start_basis":"LEGACY_UNKNOWN",
+                       "primary_confirmed":True,"request_id":request.state.request_id},body.reason)
+            return {"mode": MODE, "primary_confirmed": True}
 
     @app.post("/api/work/stores/{store}/memberships/{identifier}", dependencies=[Depends(require_origin)])
     def change_membership(store: Slug, identifier: int, body: ChangeMembership, request: Request):
@@ -232,21 +326,19 @@ def register_work_ledger(app, settings):
             require_store(cursor,actor,store,lock=True)
             if actor.role != "owner":
                 raise HTTPException(403)
-            cursor.execute("""SELECT m.id,m.user_id,m.active,u.role,u.enabled FROM store_memberships m JOIN users u ON u.id=m.user_id
-                WHERE m.id=%s AND m.store_id=%s AND u.role IN ('employee','manager') FOR UPDATE OF m FOR SHARE OF u""", (identifier,store))
-            member = cursor.fetchone()
-            if not member:
-                raise HTTPException(404)
+            member, locked = lock_managed_membership(cursor,store,identifier)
+            if member["role"] == "employee":
+                require_employee_access_change(cursor, member, locked, active=body.active)
             before = bool(member["active"])
             if body.active != before:
                 if body.active:
-                    if not member["enabled"]:
-                        raise HTTPException(409)
-                    cursor.execute("""SELECT id FROM store_memberships WHERE user_id=%s AND active=1
-                        AND (%s='employee' OR store_id=%s) FOR UPDATE""", (member["user_id"],member["role"],store))
-                    if cursor.fetchone():
-                        raise HTTPException(409)
+                    require_membership_restore(member,locked)
                 cursor.execute("UPDATE store_memberships SET active=%s WHERE id=%s", (body.active,identifier))
+                after = {"membership":identifier,"active":body.active}
+                if member["role"] == "employee":
+                    cursor.execute("DELETE FROM staff_sessions WHERE user_id=%s", (member["user_id"],))
+                    after["sessions_revoked"] = cursor.rowcount
+                    after["request_id"] = request.state.request_id
                 audit(cursor,actor,store,"change_access",{"membership":identifier,"active":before},
-                      {"membership":identifier,"active":body.active},body.reason)
+                      after,body.reason)
             return {"mode": MODE, "active": body.active}

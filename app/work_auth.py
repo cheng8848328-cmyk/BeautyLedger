@@ -18,6 +18,15 @@ COOKIE = "__Host-bl1-work"
 WINDOW = 300
 HASH_SLOTS = BoundedSemaphore(4)
 TOKEN = re.compile(r"[A-Za-z0-9_-]{43}")
+# A legacy confirmation takes effect now for access while its original start stays unknown.
+CURRENT_PRIMARY_ASSIGNMENT = """a.effective_to IS NULL AND a.confirmed_at<=UTC_TIMESTAMP(6)
+    AND (a.start_basis='LEGACY_UNKNOWN' OR a.effective_from<=UTC_TIMESTAMP(6))"""
+HAS_ASSIGNMENT_HISTORY = """EXISTS (SELECT 1 FROM employment_assignments history
+    WHERE history.employee_id=u.employee_id)"""
+EMPLOYEE_PRIMARY_SCOPE = f"""(EXISTS (SELECT 1 FROM employment_assignments a
+        WHERE a.employee_id=u.employee_id AND a.membership_id=m.id AND {CURRENT_PRIMARY_ASSIGNMENT})
+    OR (NOT {HAS_ASSIGNMENT_HISTORY}
+        AND (SELECT COUNT(*) FROM store_memberships legacy WHERE legacy.user_id=u.id)=1))"""
 
 
 class WorkLogin(BaseModel):
@@ -58,12 +67,12 @@ def resolve(cursor, request, *, lock=False):
 
 
 def memberships(cursor, actor, *, lock=False):
+    employee_scope = " AND " + EMPLOYEE_PRIMARY_SCOPE if actor.role == "employee" else ""
     cursor.execute("""SELECT m.id AS membership_id,s.id,s.name FROM store_memberships m
-        JOIN stores s ON s.id=m.store_id WHERE m.user_id=%s AND m.active=1
-        ORDER BY s.id,m.id""" + (" FOR SHARE" if lock else ""), (actor.id,))
-    rows = cursor.fetchall()
-    # An ambiguous employee placement has no effective permissions pending the transfer policy.
-    return rows if actor.role != "employee" or len(rows) == 1 else []
+        JOIN stores s ON s.id=m.store_id JOIN users u ON u.id=m.user_id
+        WHERE m.user_id=%s AND m.active=1""" + employee_scope + " ORDER BY s.id,m.id"
+        + (" FOR SHARE" if lock else ""), (actor.id,))
+    return cursor.fetchall()
 
 
 def require_store(cursor, actor, store, *, lock=False):
@@ -75,9 +84,8 @@ def require_store(cursor, actor, store, *, lock=False):
 
 def staff_at(cursor, store, *, lock=False):
     cursor.execute("""SELECT e.id,e.name FROM employees e JOIN users u ON u.employee_id=e.id AND u.enabled=1
-        JOIN store_memberships m ON m.user_id=u.id AND m.active=1 WHERE m.store_id=%s
-        AND (SELECT COUNT(*) FROM store_memberships all_stores WHERE all_stores.user_id=u.id AND all_stores.active=1)=1
-        ORDER BY e.name,e.id""" + (" FOR SHARE" if lock else ""), (store,))
+        JOIN store_memberships m ON m.user_id=u.id AND m.active=1 WHERE m.store_id=%s AND """
+        + EMPLOYEE_PRIMARY_SCOPE + " ORDER BY e.name,e.id" + (" FOR SHARE" if lock else ""), (store,))
     return cursor.fetchall()
 
 
@@ -132,6 +140,10 @@ def register_work_auth(app, settings):
             row = cursor.fetchone()
             if not row:
                 raise HTTPException(401, "INVALID_CREDENTIALS")
+            if row["role"] == "employee":
+                # Serialize session issuance with suspension and restoration.
+                cursor.execute("""SELECT id FROM store_memberships FORCE INDEX (user_access)
+                    WHERE user_id=%s ORDER BY active,store_id,id FOR SHARE""", (row["id"],))
             old = token_hash(request.cookies.get(COOKIE))
             if old:
                 cursor.execute("DELETE FROM staff_sessions WHERE token_hash=%s", (old,))

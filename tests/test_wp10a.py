@@ -94,8 +94,9 @@ class DatabaseGuardTests(unittest.TestCase):
         cursor.fetchone.side_effect = [{**server_info, **(server or {})},
                                        {"marker": marker if marker is not None else self.settings.marker},
                                        {"table_type": "BASE TABLE", "engine": "InnoDB"}]
-        first = load_migrations()[0]
-        cursor.fetchall.side_effect = [[dict(first.identity, id=1, mode="open")], [applied(first)], []]
+        migrations = load_migrations()
+        cursor.fetchall.side_effect = [[dict(migrations[-1].identity, id=1, mode="open")],
+                                       [applied(item) for item in migrations], []]
         return connection, cursor
 
     def test_actual_identity_mismatch_prevents_fixture_sql(self):

@@ -109,7 +109,7 @@ def create_app(settings: Settings | WorkSettings | None = None, *, browser_launc
     @app.exception_handler(StarletteHTTPException)
     async def http_error(request: Request, error: StarletteHTTPException) -> JSONResponse:
         code = ERROR_CODES.get(error.status_code, "HTTP_ERROR")
-        if error.detail in ("INVALID_CREDENTIALS", "ORIGIN_MISMATCH"):
+        if error.detail in ("INVALID_CREDENTIALS", "ORIGIN_MISMATCH", "PRIMARY_STORE_CONFIRMATION_REQUIRED"):
             code = error.detail
         return error_response(
             request, error.status_code, code, error.headers,

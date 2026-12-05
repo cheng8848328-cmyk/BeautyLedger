@@ -198,24 +198,45 @@ const workLedger = (() => {
       options.replaceChildren();
       for (const member of memberships) {
         const line = addText(options,"form","","work-record");
-        addText(line,"p",`${member.username} · ${member.role === "manager" ? "店长" : "员工"} · ${member.active ? "已授权" : "已停用"}`);
+        const status = [member.username, member.role === "manager" ? "店长" : "员工"];
+        const canConfirm = member.can_confirm_primary;
+        if (member.role === "manager" || member.primary_confirmed) {
+          status.push(member.active ? "已授权" : "已停用");
+        }
+        if (member.primary_confirmed) status.push("主店已确认");
+        else if (canConfirm) status.push(member.active ? "待确认主店" : "待确认主店 · 授权停用");
+        else if (member.role === "employee") status.push("非当前主店");
+        addText(line,"p",status.join(" · "));
         const label = addText(line,"label","原因 ");
         const input = addText(label,"input","");
         input.required = true;
         input.maxLength = 240;
+        const confirm = canConfirm ? addText(line,"button","确认主店","local-link") : null;
         const update = addText(line,"button",member.active ? "停用门店访问" : "恢复门店访问","local-link");
-        update.type = "submit";
+        const actions = [confirm, update].filter(Boolean);
+        for (const action of actions) action.type = "submit";
         line.addEventListener("submit",async event => {
           event.preventDefault();
-          update.disabled = true;
+          if (state !== current) return;
+          const confirming = confirm !== null && event.submitter === confirm;
+          const path = `${current.base}/memberships/${member.id}`;
+          const payload = {reason:input.value};
+          if (!confirming) payload.active = !member.active;
+          for (const action of actions) action.disabled = true;
           try {
-            await api(`${current.base}/memberships/${member.id}`, {method:"POST",body:{active:!member.active,reason:input.value}});
-            notice("门店访问权限已更新。");
+            await api(confirming ? path + "/primary" : path, {method:"POST",body:payload});
+            if (state !== current) return;
+            notice(confirming ? "已确认该员工的主店。" : "门店访问权限已更新。");
             await loadPermissions();
           } catch (error) {
-            notice(errorText(error));
+            if (state === current) {
+              const conflict = error.message === "PRIMARY_STORE_CONFIRMATION_REQUIRED"
+                ? "请先确认员工的主店，再更改门店访问。"
+                : "请核对员工当前的任职及账号状态。";
+              notice(error.status === 409 ? conflict : errorText(error));
+            }
           } finally {
-            update.disabled = false;
+            for (const action of actions) action.disabled = false;
           }
         });
       }

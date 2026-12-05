@@ -17,6 +17,7 @@ from app.work_db import (
     HOST, DatabaseUnavailable, TestDatabaseConfigurationError, WorkSettings, migrate,
     synthetic_test_transaction, verify_test_database,
 )
+from app.work_migrations import load_migrations
 
 
 STORE = "joo-chiat"
@@ -25,7 +26,7 @@ DAY = "2026-11-30"
 BASE = f"/api/work/stores/{STORE}/records"
 
 
-class WorkLedgerTests(unittest.IsolatedAsyncioTestCase):
+class WorkLedgerFixture(unittest.IsolatedAsyncioTestCase):
     @classmethod
     def setUpClass(cls):
         cls.settings = WorkSettings.from_test_environ()
@@ -50,7 +51,8 @@ class WorkLedgerTests(unittest.IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self):
         with synthetic_test_transaction(self.operator) as db:
-            for table in ("record_audit_logs", "record_requests", "service_records", "staff_sessions", "login_limits"):
+            for table in ("record_audit_logs", "record_requests", "service_records", "staff_sessions", "login_limits",
+                          "employment_assignments"):
                 db.execute(f"DELETE FROM {table}")
             db.execute("UPDATE users SET enabled=1")
             db.execute("UPDATE store_memberships SET active=1")
@@ -94,10 +96,13 @@ class WorkLedgerTests(unittest.IsolatedAsyncioTestCase):
             db.execute(sql,parameters)
             return db.fetchall()
 
+
+class WorkLedgerTests(WorkLedgerFixture):
     def test_migration_is_repeatable_and_all_tables_are_innodb(self):
         self.operator.require_synthetic_test()
         migrate(self.operator)
-        self.assertEqual(self.read("SELECT version FROM phase1_schema_versions"), [{"version":1}])
+        self.assertEqual(self.read("SELECT version FROM phase1_schema_versions ORDER BY version"),
+                         [{"version": migration.version} for migration in load_migrations()])
         self.assertEqual(self.read("SELECT COUNT(*) AS n FROM information_schema.tables WHERE table_schema=DATABASE() AND engine<>'InnoDB'"),[{"n":0}])
 
     async def test_individual_password_and_cookie_flags(self):

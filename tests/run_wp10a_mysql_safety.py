@@ -178,7 +178,14 @@ class PrivateMySQL:
             cursor.execute(f"USE {DATABASE}")
             yield cursor
 
-    def reset(self, *, migrate=True, seed=False):
+    def version_one_catalog(self, name):
+        catalog = self.temp / name
+        catalog.mkdir()
+        for path in MIGRATIONS.glob("001_work.*"):
+            shutil.copyfile(path, catalog / path.name)
+        return catalog
+
+    def reset(self, *, migrate=True, seed=False, directory=MIGRATIONS):
         with self.admin.cursor() as cursor:
             self._verify_owner(cursor)
             cursor.execute(f"DROP DATABASE IF EXISTS {DATABASE}")
@@ -190,18 +197,22 @@ class PrivateMySQL:
             cursor.execute("CREATE TABLE phase1_scope (id INT PRIMARY KEY, marker CHAR(32) NOT NULL) ENGINE=InnoDB")
             cursor.execute("INSERT INTO phase1_scope VALUES (1,%s)", (self.marker,))
         operator = work_db.WorkSettings.from_test_environ(migration=True)
-        fresh = work_db.verify_test_database(operator)
+        operator.require_synthetic_test()
+        fresh = work_db.migration_status(operator, directory=directory)
         if fresh.version != 0 or fresh.history_exists or fresh.mode != "uninitialized":
             raise RuntimeError("The reset did not leave a new verified synthetic schema.")
         if not migrate:
             return
-        work_db.migrate(operator)
+        work_db.migrate(operator, directory=directory)
+        grants_by_table = {
+            "staff_sessions": "INSERT, DELETE", "login_limits": "INSERT, UPDATE, DELETE",
+            "record_audit_logs": "INSERT", "record_requests": "INSERT, UPDATE",
+            "service_records": "INSERT, UPDATE", "store_memberships": "UPDATE",
+        }
+        if any("employment_assignments" in item.tables for item in load_migrations(directory)):
+            grants_by_table["employment_assignments"] = "INSERT"
         with self.sql() as cursor:
-            for table, grants in {
-                "staff_sessions": "INSERT, DELETE", "login_limits": "INSERT, UPDATE, DELETE",
-                "record_audit_logs": "INSERT", "record_requests": "INSERT, UPDATE",
-                "service_records": "INSERT, UPDATE", "store_memberships": "UPDATE",
-            }.items():
+            for table, grants in grants_by_table.items():
                 cursor.execute(f"GRANT {grants} ON {DATABASE}.{table} TO '{RUNTIME}'@'localhost'")
         if seed:
             work_seed.seed(operator, self.account_passwords)
@@ -212,13 +223,17 @@ class PrivateMySQL:
 
 class MySQLSafetyTests(unittest.TestCase):
     def setUp(self):
-        self.db.reset()
+        self.catalog = self.db.version_one_catalog(self._testMethodName)
+        self.db.reset(directory=self.catalog)
         self.runtime = work_db.WorkSettings.from_test_environ()
         self.operator = work_db.WorkSettings.from_test_environ(migration=True)
-        self.catalog = self.db.temp / self._testMethodName
-        self.catalog.mkdir()
-        for name in ("001_work.sql", "001_work.schema.json"):
-            shutil.copyfile(MIGRATIONS / name, self.catalog / name)
+        self.runtime_migrations = load_migrations(self.catalog)
+        # Model an already-running v1 process while fixture versions arrive. The
+        # explicit migration calls still use their real test catalogs.
+        self.enterContext(patch("app.work_db.load_migrations", side_effect=self.runtime_catalog))
+
+    def runtime_catalog(self, directory=None):
+        return self.runtime_migrations if directory is None else load_migrations(directory)
 
     def status(self):
         return work_db.migration_status(self.operator, directory=self.catalog)
@@ -242,14 +257,16 @@ class MySQLSafetyTests(unittest.TestCase):
     def test_real_identity_rechecked_before_fixture_and_browser_write(self):
         from app.main import TEST_RUN_HEADER, create_app
 
+        self.runtime_migrations = load_migrations()
+        self.db.reset(seed=True)
         for options in ({"marker": token_hex(16)}, {"test_server_uuid": "00000000-0000-0000-0000-000000000000"}):
             with self.subTest(field=next(iter(options))):
                 bad = replace(self.operator, **options)
                 with self.assertRaises(work_db.DatabaseUnavailable):
                     with work_db.synthetic_test_transaction(bad):
                         self.fail("Unapproved database allowed fixture setup.")
-        self.assertEqual(work_db.verify_test_database(self.runtime).version, 1)
-        work_seed.seed(self.operator, self.db.account_passwords)
+        verified = work_db.verify_test_database(self.runtime)
+        self.assertEqual((verified.version, verified.mode), (self.runtime_migrations[-1].version, "open"))
 
         async def login(app, run):
             headers = {"Origin": self.runtime.origin}
@@ -492,6 +509,42 @@ class MySQLSafetyTests(unittest.TestCase):
         self.assertEqual(self.status().mode, "open")
 
 
+class PrimaryAssignmentMigrationTests(unittest.TestCase):
+    def test_002_upgrades_001_without_inferring_assignment_history_or_rewriting_records(self):
+        legacy = self.db.version_one_catalog("wp1a_upgrade_001")
+        self.db.reset(directory=legacy)
+        operator = work_db.WorkSettings.from_test_environ(migration=True)
+        with patch("app.work_db.load_migrations", return_value=load_migrations(legacy)):
+            work_seed.seed(operator, self.db.account_passwords)
+            with work_db.synthetic_test_transaction(operator) as cursor:
+                cursor.execute("""INSERT INTO service_records
+                    (id,store_id,membership_id,employee_id,business_date,service_id,service_name,
+                    original_price_cents,amount_cents,status,created_by,updated_by)
+                    SELECT %s,m.store_id,m.id,u.employee_id,'2026-11-30','care-60','Synthetic service',
+                           6800,5999,'draft',u.id,u.id
+                    FROM store_memberships m JOIN users u ON u.id=m.user_id WHERE u.username='demo-jc-01'""",
+                    ("4" * 32,))
+        with self.db.sql() as cursor:
+            cursor.execute("SELECT * FROM service_records")
+            original = cursor.fetchall()
+            self.assertEqual(len(original), 1)
+        status = work_db.migration_status(operator)
+        self.assertEqual([item.name for item in status.pending], ["002_employment_assignments"])
+        self.assertEqual(status.version, 1)
+        with self.assertRaisesRegex(MigrationError, "Enter maintenance"):
+            work_db.migrate(operator)
+        work_db.migration_maintenance(operator)
+        applied = work_db.migrate(operator)
+        self.assertEqual((applied.version, applied.mode, applied.pending), (2, "open", ()))
+        self.assertEqual(applied.applied[0], status.applied[0])
+        self.assertEqual(work_db.migrate(operator).applied, applied.applied)
+        with work_db.synthetic_test_transaction(operator) as cursor:
+            cursor.execute("SELECT * FROM service_records")
+            self.assertEqual(cursor.fetchall(), original)
+            cursor.execute("SELECT COUNT(*) AS n FROM employment_assignments")
+            self.assertEqual(cursor.fetchone(), {"n": 0})
+
+
 def run_suite(db, name, suite):
     stream = io.StringIO()
     result = unittest.TextTestRunner(stream=stream, verbosity=2).run(suite)
@@ -502,6 +555,8 @@ def run_suite(db, name, suite):
 
 
 def run(db):
+    from test_wp1a_p1_mysql import AssignmentEvidenceTests, PrimaryResolutionTests
+
     db.reset(seed=True)
     existing = unittest.TestLoader().discover(str(PROJECT / "tests"), pattern="test_work_ledger.py")
     regressions_ok = run_suite(db, "EXISTING_MYSQL", existing)
@@ -512,11 +567,20 @@ def run(db):
     else:
         print(db.redact(precheck.stderr or precheck.stdout), end="", flush=True)
         print("INSTANCE_SAFETY_PRECHECK=FAIL", flush=True)
+    primary = unittest.TestLoader().discover(str(PROJECT / "tests"), pattern="test_wp1a_mysql.py")
+    primary_ok = run_suite(db, "WP1A_MYSQL", primary)
+    loader = unittest.TestLoader()
+    resolution_ok = run_suite(db, "WP1A_P1_01_MYSQL", loader.loadTestsFromTestCase(PrimaryResolutionTests))
+    evidence_ok = run_suite(db, "WP1A_P1_02_MYSQL", loader.loadTestsFromTestCase(AssignmentEvidenceTests))
     suite = unittest.TestLoader().loadTestsFromTestCase(MySQLSafetyTests)
     for test in suite:
         test.db = db
     safety_ok = run_suite(db, "REAL_MYSQL_SAFETY", suite)
-    return regressions_ok and precheck_ok and safety_ok
+    upgrade = unittest.TestLoader().loadTestsFromTestCase(PrimaryAssignmentMigrationTests)
+    for test in upgrade:
+        test.db = db
+    upgrade_ok = run_suite(db, "WP1A_MIGRATION", upgrade)
+    return all((regressions_ok, precheck_ok, primary_ok, resolution_ok, evidence_ok, safety_ok, upgrade_ok))
 
 
 def main():
