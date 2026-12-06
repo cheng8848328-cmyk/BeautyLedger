@@ -1,11 +1,77 @@
-/data/
-__pycache__/
-*.py[cod]
-.env
-.env.*
-!.env.example
+# Python 环境和生成文件
 .venv/
 venv/
+env/
+__pycache__/
+*.py[cod]
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
 .coverage
+.coverage.*
 htmlcov/
+build/
+dist/
+*.egg-info/
+
+# IDE 和操作系统本机文件
+.vscode/
+.idea/
+*.code-workspace
+*.swp
+.DS_Store
+Thumbs.db
+
+# 本机环境与凭据
+.env
+.env.*
+.envrc
+.netrc
+.git-credentials
+id_rsa
+id_ed25519
+credentials/
+secrets/
+*.pem
+*.key
+*.p12
+*.pfx
+
+# 数据库、边车和备份
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.bak
+*.backup
+*.blbackup
+backup/
+backups/
+
+# 日志、浏览器输出和临时文件
+*.log
+*.log.*
+logs/
+tmp/
+temp/
+*.tmp
+*.temp
+*~
+browser-artifacts/
+test-results/
+
+# 本地业务资料和审计
+/data/
+/business-data/
+/customer-data/
+/employee-data/
+/exports/
+/imports/
+candidate-*.json
+/docs/git-baseline-readonly-audit.md
+/docs/phase1-local-acceptance-report.md
+
+# 已核验的合成数据
+!/app/fixtures/v2-ledgers.json

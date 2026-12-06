@@ -1,0 +1,214 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>BeautyLedger · TEST_ONLY</title>
+  <link rel="stylesheet" href="/assets/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="frame topbar-inner">
+      <div class="navigation" id="navigation">
+        <div class="brand">
+          <button id="menu-button" class="brand-mark" type="button" hidden aria-label="导航菜单" aria-controls="site-menu" aria-expanded="false">
+            <span></span><span></span><span></span>
+          </button>
+          BeautyLedger
+        </div>
+        <nav class="site-menu" id="site-menu" aria-label="BeautyLedger 导航" hidden>
+          <ul id="store-nav"></ul>
+          <div class="nav-section" id="management-nav" hidden>
+            <a class="local-link" id="management-link" href="#management">老板管理后台</a>
+          </div>
+          <div class="nav-section" id="employee-nav-section" hidden>
+            <p class="muted" id="employee-nav-heading"></p>
+            <ul id="employee-nav"></ul>
+          </div>
+        </nav>
+      </div>
+      <div class="account-bar">
+        <span class="environment" id="environment-label">TEST_ONLY · 合成数据</span>
+        <button id="replace-authenticator" class="local-link" type="button" hidden>更换验证器</button>
+        <button id="logout-button" class="local-link logout-button" type="button" hidden>退出</button>
+      </div>
+    </div>
+  </header>
+  <div class="frame">
+    <p id="load-message" class="load-message" role="status">正在连接本地服务…</p>
+    <main id="login-page" hidden>
+      <div class="title-band"><h1 id="login-heading">测试登录</h1></div>
+      <form id="login-form" class="panel login-form" method="post" action="/api/auth/login">
+        <p class="identity" id="login-hint">使用合成测试账号 employee、manager 或 owner。</p>
+        <label>账号<input id="username" name="username" autocomplete="username" required maxlength="48"></label>
+        <label><span id="password-label">测试密码</span><input id="password" name="password" type="password" autocomplete="current-password" required maxlength="128"></label>
+        <label id="binding-code-label" hidden>一次性设置授权<input id="binding-code" maxlength="64" autocomplete="off" spellcheck="false"></label>
+        <button class="login-submit" type="submit">登录</button>
+        <button id="recover-authenticator" class="local-link" type="submit" hidden>更换管理员验证器</button>
+        <p id="login-error" role="alert" hidden></p>
+      </form>
+      <form id="identity-form" class="panel login-form" hidden>
+        <h2 id="identity-heading">身份验证</h2>
+        <p id="identity-help"></p>
+        <label id="identity-key-label" hidden>设置密钥<input id="identity-key" readonly autocomplete="off" spellcheck="false"></label>
+        <label id="identity-code-label"><span id="identity-code-title">验证码或恢复代码</span><input id="identity-code" autocomplete="one-time-code" maxlength="40"></label>
+        <ol id="identity-recovery-codes" hidden></ol>
+        <label id="identity-saved-label" hidden><input id="identity-saved" type="checkbox"> 我已保存恢复代码</label>
+        <p id="identity-error" role="alert" hidden></p>
+        <button class="login-submit" type="submit">继续</button>
+        <button id="identity-cancel" class="local-link" type="button">返回登录</button>
+      </form>
+    </main>
+    <noscript><p class="load-message">请使用启用 JavaScript 的 Edge 或 Chrome 打开本页。</p></noscript>
+    <main id="work-page" hidden>
+      <div class="title-band"><h1 id="work-heading" tabindex="-1">今日记工</h1><p id="work-identity" class="muted"></p></div>
+      <div class="panel work-toolbar">
+        <label id="work-store-label">门店<select id="work-store"></select></label>
+        <label>查看日期<input id="work-day" type="date" required></label>
+        <button id="work-add" type="button" class="login-submit">新增服务</button>
+        <label id="work-issues-label"><input id="work-issues" type="checkbox"> 只看异常记录</label>
+      </div>
+      <p id="work-message" class="load-message" role="status" hidden></p>
+      <button id="work-retry" class="login-submit" type="button" hidden>重试上次操作</button>
+      <form id="work-form" class="panel work-panel" hidden>
+        <h2 id="work-entry-heading">新增服务</h2>
+        <fieldset id="work-fields" class="work-fields">
+          <label>营业日期<input id="work-business-date" name="business_date" type="date" required min="1000-01-01" max="9999-12-31"></label>
+          <label>服务项目<select id="work-service" name="service_id" required></select></label>
+          <label>实际收费（SGD）<input name="amount" inputmode="decimal" maxlength="10" required></label>
+          <details class="work-options">
+            <summary>更多选项</summary>
+            <div class="work-fields">
+              <label>第二位服务员工<select id="work-second" name="second_employee_id"></select></label>
+              <label>折扣（SGD）<input name="discount" inputmode="decimal" maxlength="10"></label>
+              <label>赠送原因<input name="gift_reason" maxlength="240"></label>
+              <label>关联预约<input name="booking_reference" maxlength="64"></label>
+              <label>备注<textarea name="note" maxlength="500" rows="2"></textarea></label>
+            </div>
+          </details>
+        </fieldset>
+        <div class="work-actions">
+          <button class="login-submit" id="work-save" type="submit">保存草稿</button>
+          <button class="login-submit" id="work-submit" type="button" hidden>提交审核</button>
+          <button class="local-link" id="work-close" type="button">收起</button>
+        </div>
+      </form>
+      <section class="panel work-panel" aria-labelledby="work-list-heading">
+        <h2 id="work-list-heading">我的记录</h2>
+        <div id="work-records" class="work-records"></div>
+      </section>
+      <details id="work-permissions" class="panel work-panel" hidden>
+        <summary>门店访问权限</summary>
+        <div id="work-memberships" class="work-records"></div>
+      </details>
+    </main>
+    <main id="directory-page" hidden>
+      <div class="title-band">
+        <div>
+          <h1 id="directory-heading" tabindex="-1"></h1>
+          <p class="identity" id="directory-description"></p>
+        </div>
+      </div>
+      <div class="review demo-notice" id="management-notice" hidden>
+        <p>此页按 TEST_ONLY 权限展示三家合成门店。</p>
+      </div>
+      <div class="summary directory" id="directory-cards"></div>
+    </main>
+    <main id="ledger" hidden>
+      <div class="title-band">
+        <div>
+          <h1 id="ledger-heading" tabindex="-1">月度记工表</h1>
+          <dl class="identity" aria-label="记工表资料">
+            <div><dt>月份</dt><dd id="month"></dd></div>
+            <div><dt>门店</dt><dd><a class="local-link" id="store"></a></dd></div>
+            <div><dt>员工</dt><dd id="employee"></dd></div>
+          </dl>
+        </div>
+        <div class="period-controls">
+          <label>年份<select id="year-select"></select></label>
+          <label>月份<select id="month-select"></select></label>
+        </div>
+      </div>
+
+      <dl class="summary" aria-label="月度汇总">
+        <div class="metric primary">
+          <dt>月度普通服务业绩</dt>
+          <dd><span id="amount-total"></span><small id="amount-days"></small></dd>
+        </div>
+        <div class="metric">
+          <dt>每日实际人数累计</dt>
+          <dd id="people-total"></dd>
+        </div>
+        <div class="metric">
+          <dt>原表来源覆盖</dt>
+          <dd id="source-coverage"></dd>
+        </div>
+      </dl>
+
+      <p class="review demo-notice" id="empty-month" role="status" hidden>本月暂无数据。日历中的日期均为未记录。</p>
+
+      <div class="workspace">
+        <section class="panel ledger-panel" aria-labelledby="daily-heading">
+          <header class="panel-heading">
+            <h2 id="daily-heading">每日记录</h2>
+            <p id="daily-help">点选日期查看完整备注</p>
+          </header>
+          <div class="table-scroll" id="table-scroll" role="region" aria-labelledby="daily-heading" aria-describedby="daily-help" tabindex="0">
+            <table aria-label="每日记工记录">
+              <colgroup>
+                <col class="c-date"><col class="c-amount"><col class="c-short"><col class="c-hours">
+                <col class="c-short"><col class="c-short"><col class="c-status"><col>
+              </colgroup>
+              <thead>
+                <tr>
+                  <th scope="col">日期</th><th scope="col" class="align-right">普通业绩</th>
+                  <th scope="col" class="align-right">人数</th><th scope="col">工作时长</th>
+                  <th scope="col">预约</th><th scope="col">加钟</th><th scope="col">员工状态</th><th scope="col">备注</th>
+                </tr>
+              </thead>
+              <tbody id="days"></tbody>
+            </table>
+          </div>
+          <p class="legend">— 原表空白 · 0 明确零值 · OFF 休息或请假 · 待辨认 原表有笔迹 · 未记录 无原表记录</p>
+        </section>
+
+        <aside class="details" aria-label="详情和独立记录">
+          <section class="panel detail-panel day-panel" id="day-detail" aria-labelledby="day-heading">
+            <div class="detail-head">
+              <h2 id="day-heading">所选日期</h2>
+              <p class="detail-date" id="selected-date"></p>
+            </div>
+            <div aria-live="polite" aria-atomic="true">
+              <p class="pill alert" id="selected-status" hidden></p>
+              <p class="source" id="selected-source"></p>
+              <p class="note-label" id="selected-note-label">备注原文</p>
+              <p class="note" id="selected-note"></p>
+            </div>
+          </section>
+
+          <section class="panel detail-panel" aria-labelledby="topup-heading">
+            <div class="detail-head">
+              <h2 id="topup-heading">独立顾客充值</h2>
+              <span class="pill" id="topup-count"></span>
+            </div>
+            <ul class="entries" id="topups"></ul>
+            <p class="source">不计入月度普通服务业绩。</p>
+          </section>
+
+          <section class="panel detail-panel" aria-labelledby="issue-heading">
+            <div class="detail-head">
+              <h2 id="issue-heading">待核问题</h2>
+              <span class="pill alert" id="issue-count"></span>
+            </div>
+            <ul class="entries" id="issues"></ul>
+          </section>
+        </aside>
+      </div>
+    </main>
+  </div>
+
+  <script defer src="/assets/work.js"></script>
+  <script defer src="/assets/app.js"></script>
+</body>
+</html>
