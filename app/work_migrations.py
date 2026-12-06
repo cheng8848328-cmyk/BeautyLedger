@@ -131,13 +131,13 @@ def load_migrations(directory=MIGRATIONS):
         if not all(statements):
             raise MigrationError(f"{name} contains an empty migration statement.")
         if contract.is_file():
-            if len(statements) != 1:
-                raise MigrationError(f"{name} requires one DDL statement per structural contract.")
-            statement = statements[0]
-            match = CREATE.match(statement) if INNODB.search(statement) else ALTER.match(statement)
-            tables = (_target(match, name),)
+            alters = tuple(ALTER.match(statement) for statement in statements)
+            tables = tuple(_target(alter or (CREATE.match(statement) if INNODB.search(statement) else None), name)
+                           for statement, alter in zip(statements, alters))
+            if len(set(tables)) != len(tables):
+                raise MigrationError(f"{name} requires one DDL statement per distinct target table.")
             raw_contract, before, after = _load_contract(contract, tables, name)
-            if bool(ALTER.match(statement)) != (before[tables[0]] is not None):
+            if any(bool(alter) != (before[table] is not None) for table, alter in zip(tables, alters)):
                 raise MigrationError(f"{name} contract has the wrong initial table state.")
             contracts.add(contract)
             checksum = sha256(raw + b"\0" + raw_contract).hexdigest()

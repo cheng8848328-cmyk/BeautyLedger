@@ -27,6 +27,10 @@ let appMode = "TEST_ONLY";
 const loginPage = byId("login-page");
 const loginForm = byId("login-form");
 const logoutButton = byId("logout-button");
+const identityForm = byId("identity-form");
+const replaceAuthenticator = byId("replace-authenticator");
+const recoverAuthenticator = byId("recover-authenticator");
+let identityStep = null;
 const loadMessage = byId("load-message");
 
 class ApiError extends Error {
@@ -370,8 +374,10 @@ function changePeriod() {
 }
 
 async function enter(profile) {
+  clearIdentity();
   const directory = await api("/api/stores");
   if (profile.mode === "WORK_LEDGER") {
+    replaceAuthenticator.hidden = profile.role !== "owner";
     setMode(profile.mode);
     viewer = profile;
     stores = directory.stores;
@@ -408,6 +414,11 @@ async function enter(profile) {
 }
 
 function showLogin(message = "") {
+  clearIdentity();
+  replaceAuthenticator.hidden = true;
+  recoverAuthenticator.hidden = appMode !== "WORK_LEDGER";
+  byId("binding-code-label").hidden = true;
+  byId("binding-code").value = "";
   routeVersion++;
   viewer = null;
   workLedger.clear();
@@ -442,14 +453,22 @@ async function submitLogin(event) {
   const errorMessage = byId("login-error");
   if (submit.disabled) return;
   submit.disabled = true;
+  recoverAuthenticator.disabled = true;
   errorMessage.hidden = true;
   showStatus();
   try {
-    const profile = await api("/api/auth/login", {
-      method: "POST",
-      body: { username: byId("username").value.trim(), password: byId("password").value }
-    });
-    await enter(profile);
+    const body = {username:byId("username").value.trim(), password:byId("password").value};
+    if (appMode === "WORK_LEDGER") {
+      if (byId("binding-code").value) body.enrollment_code = byId("binding-code").value;
+      if (event.submitter === recoverAuthenticator) body.recover_authenticator = true;
+    }
+    const profile = await api("/api/auth/login", {method:"POST",body});
+    if (profile.auth_step === "enrollment_authorization_required") {
+      showLogin("请向负责人领取一次性设置授权，再输入密码和设置授权。");
+      byId("binding-code-label").hidden = false;
+      byId("binding-code").focus();
+    } else if (profile.auth_step) showIdentity(profile);
+    else await enter(profile);
   } catch (error) {
     errorMessage.textContent = withRequestId(
       error.status === 401 ? (appMode === "WORK_LEDGER" ? "无法登录。请核对账号和密码，或联系负责人。" : "测试账号或密码不正确。")
@@ -459,7 +478,78 @@ async function submitLogin(event) {
     errorMessage.hidden = false;
   } finally {
     byId("password").value = "";
+    byId("binding-code").value = "";
     submit.disabled = false;
+    recoverAuthenticator.disabled = false;
+  }
+}
+
+function clearIdentity() {
+  identityStep = null;
+  identityForm.reset();
+  byId("identity-key").value = "";
+  byId("identity-code").value = "";
+  byId("identity-recovery-codes").replaceChildren();
+  byId("identity-error").textContent = "";
+  identityForm.hidden = true;
+  loginForm.hidden = false;
+}
+
+function showIdentity(result) {
+  showLogin();
+  identityStep = result.auth_step;
+  loginForm.hidden = true;
+  identityForm.hidden = false;
+  const setup = identityStep === "setup";
+  const saving = identityStep === "save_codes";
+  const recovery = identityStep === "recover_replace";
+  setText("identity-heading", setup ? "设置身份验证器" : saving ? "保存恢复代码" : recovery ? "更换验证器" : "身份验证");
+  setText("identity-code-title", setup ? "6 位验证码" : recovery ? "恢复代码" : "验证码或恢复代码");
+  const help = setup ? "打开验证器应用，使用设置密钥添加账号，然后输入 6 位验证码。"
+    : saving ? "请将恢复代码保存在安全的地方。每条只能使用一次，离开本页后无法再次查看。"
+      : recovery ? "输入一条尚未使用的恢复代码，继续设置新的验证器。"
+        : "打开验证器应用并输入 6 位验证码。若验证器已丢失，请返回登录并选择更换验证器。";
+  setText("identity-help", help);
+  byId("identity-key-label").hidden = !setup;
+  byId("identity-key").value = result.setup_key || "";
+  const code = byId("identity-code");
+  byId("identity-code-label").hidden = saving;
+  code.required = !saving;
+  code.inputMode = setup ? "numeric" : "text";
+  byId("identity-saved-label").hidden = !saving;
+  byId("identity-saved").required = saving;
+  const list = byId("identity-recovery-codes");
+  list.hidden = !saving;
+  for (const value of result.recovery_codes || []) addText(list, "li", value);
+  byId("identity-error").hidden = true;
+  (saving ? byId("identity-saved") : code).focus();
+}
+
+async function submitIdentity(event) {
+  event.preventDefault();
+  const submit = identityForm.querySelector("button[type=submit]");
+  const step = identityStep;
+  if (!step || submit.disabled) return;
+  const code = byId("identity-code");
+  const path = step === "save_codes" ? "confirm" : step === "replace" ? "replace" : "verify";
+  const body = step === "save_codes" ? {saved:byId("identity-saved").checked} : {code:code.value};
+  const message = byId("identity-error");
+  submit.disabled = true;
+  byId("identity-cancel").disabled = true;
+  message.hidden = true;
+  try {
+    const result = await api("/api/auth/mfa/" + path, {method:"POST",body});
+    if (result.auth_step) showIdentity(result);
+    else await enter(result);
+  } catch (error) {
+    message.textContent = error.status === 429 ? "尝试次数过多，请稍后再试。"
+      : error.status === 401 ? "无法验证。请检查验证码或返回登录后重试。"
+        : "身份验证未完成，请稍后重试。";
+    message.hidden = false;
+  } finally {
+    code.value = "";
+    submit.disabled = false;
+    byId("identity-cancel").disabled = false;
   }
 }
 
@@ -484,6 +574,9 @@ function setup() {
   workLedger.setup();
   loginForm.addEventListener("submit", submitLogin);
   logoutButton.addEventListener("click", logout);
+  identityForm.addEventListener("submit", submitIdentity);
+  replaceAuthenticator.addEventListener("click", () => showIdentity({auth_step:"replace"}));
+  byId("identity-cancel").addEventListener("click", logout);
 
   menuButton.addEventListener("click", () => setMenu(siteMenu.hidden));
   siteMenu.addEventListener("click", event => {

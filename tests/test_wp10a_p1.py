@@ -43,6 +43,7 @@ class CompatibilityEntryTests(unittest.TestCase):
 
 class BrowserInstanceTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        self.enterContext(patch.dict(os.environ, {"BL1_MFA_KEY": token_hex(32), "BL1_MFA_KEY_ID": "synthetic"}))
         self.settings = work_db.WorkSettings(
             "work-test", "beautyledger_test", 5001, "bl1_test_runtime", token_hex(16),
             Path(__file__), token_hex(16), "https://127.0.0.1:5005",

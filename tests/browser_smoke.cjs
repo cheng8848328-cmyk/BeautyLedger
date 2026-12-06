@@ -1,6 +1,6 @@
 const assert = require("node:assert/strict");
 const { spawn } = require("node:child_process");
-const { createHash, randomBytes, X509Certificate } = require("node:crypto");
+const { createHash, createHmac, randomBytes, X509Certificate } = require("node:crypto");
 const { existsSync } = require("node:fs");
 const { mkdtemp, readFile, realpath, rm } = require("node:fs/promises");
 const { get } = require("node:https");
@@ -41,6 +41,20 @@ const windowsPrograms = process.env.ProgramFiles || "C:\\Program Files";
 const windowsProgramsX86 = process.env["ProgramFiles(x86)"] || "C:\\Program Files (x86)";
 const edge = process.env.BL1_TEST_EDGE || join(windowsProgramsX86, "Microsoft", "Edge", "Application", "msedge.exe");
 const chrome = process.env.BL1_TEST_CHROME || join(windowsPrograms, "Google", "Chrome", "Application", "chrome.exe");
+const managerRecovery = [];
+const mfaValues = new Set();
+
+function syntheticAuthenticator(key) {
+  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+  assert.match(key, /^[A-Z2-7]{32}$/);
+  const bits = [...key].map(character => alphabet.indexOf(character).toString(2).padStart(5, "0")).join("");
+  const secret = Buffer.from(bits.match(/.{8}/g).map(value => parseInt(value, 2)));
+  const counter = Buffer.alloc(8);
+  counter.writeBigUInt64BE(BigInt(Math.floor(Date.now() / 30_000)));
+  const mac = createHmac("sha1", secret).update(counter).digest();
+  const offset = mac[mac.length - 1] & 15;
+  return String((mac.readUInt32BE(offset) & 0x7fffffff) % 1_000_000).padStart(6, "0");
+}
 
 function startWorkTarget() {
   const launch = randomBytes(32).toString("hex");
@@ -134,8 +148,9 @@ async function browserScenario(executable, width, height, touch, target) {
     args.push("--ignore-certificate-errors-spki-list=" + createHash("sha256").update(spki).digest("base64"));
   }
   if (process.env.BL1_TEST_NESTED_SANDBOX === "1") args.push("--no-sandbox");
+  const browserEnv = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("BL1_")));
   const child = spawn(executable, [...args, "about:blank"],
-                      { stdio: ["ignore", "ignore", "ignore"], windowsHide: true });
+                      { env: browserEnv, stdio: ["ignore", "ignore", "ignore"], windowsHide: true });
   let launchError;
   child.on("error", error => { launchError = error; });
   let socket;
@@ -283,6 +298,25 @@ async function browserScenario(executable, width, height, touch, target) {
       await click("#logout-button");
       await waitFor(visible("#login-page"));
       await login("demo-manager", accounts["demo-manager"]);
+      await waitFor(visible("#identity-code"));
+      const needsSetup = await evaluate(visible("#identity-key"));
+      const setupKey = needsSetup ? await evaluate(element("#identity-key") + ".value") : null;
+      if (setupKey) mfaValues.add(setupKey);
+      const factor = needsSetup ? syntheticAuthenticator(setupKey) : managerRecovery.shift();
+      assert.ok(factor, "The full Work browser smoke requires a freshly seeded synthetic Manager.");
+      mfaValues.add(factor);
+      await evaluate(element("#identity-code") + ".value = " + JSON.stringify(factor));
+      await click("#identity-form button[type=submit]");
+      if (needsSetup) {
+        await waitFor(visible("#identity-saved"));
+        const codes = await evaluate("[...document.querySelectorAll('#identity-recovery-codes li')].map(row => row.textContent)");
+        for (const code of codes) {
+          mfaValues.add(code);
+          managerRecovery.push(code);
+        }
+        await click("#identity-saved");
+        await click("#identity-form button[type=submit]");
+      }
       await waitFor(textIs("#work-heading", "待审核记录"));
       const contains = JSON.stringify(`SGD ${finalAmount} · 等待审核`);
       await waitFor(element("#work-records") + ".innerText.includes(" + contains + ")");
@@ -415,7 +449,7 @@ async function browserScenario(executable, width, height, touch, target) {
   }
 })().catch(error => {
   let message = String(error.stack || error);
-  for (const secret of [password, ...Object.values(accounts)].filter(Boolean)) {
+  for (const secret of [password, ...Object.values(accounts), ...mfaValues].filter(Boolean)) {
     message = message.split(secret).join("[redacted]").split(JSON.stringify(secret).slice(1, -1)).join("[redacted]");
   }
   console.error(message);

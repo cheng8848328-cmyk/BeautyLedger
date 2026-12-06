@@ -14,6 +14,8 @@ from .work_auth import (
     require_store, resolve, revoke_all_sessions, staff_at,
 )
 from .work_db import MODE, work_transaction
+from .work_mfa import reset_manager_mfa
+from .work_mfa_policy import issue_enrollment
 
 
 Slug = Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9-]{0,31}$")]
@@ -94,6 +96,19 @@ def lock_managed_membership(cursor, store, identifier):
     if member is None:
         raise HTTPException(404)
     return {**subject, **member}, locked
+
+
+def owner_managed_account(cursor, request, store, identifier):
+    actor = resolve(cursor, request)
+    if actor.role != "owner":
+        raise HTTPException(403)
+    owned_stores = {row["id"] for row in memberships(cursor, actor, lock=True)}
+    if store not in owned_stores:
+        raise HTTPException(404)
+    member, locked = lock_managed_membership(cursor, store, identifier)
+    if any(item["store_id"] not in owned_stores for item in locked):
+        raise HTTPException(404)
+    return actor, member
 
 
 def open_primary_assignment(cursor, employee_id):
@@ -314,29 +329,25 @@ def register_work_ledger(app, settings):
                     AND NOT EXISTS (SELECT 1 FROM store_memberships owned
                         WHERE owned.user_id=%s AND owned.store_id=scope.store_id AND owned.active=1)) AS can_manage_account,
                 (a.membership_id IS NOT NULL AND {CURRENT_PRIMARY_ASSIGNMENT}) AS primary_confirmed,
-                (u.role='employee' AND u.enabled=1 AND NOT {HAS_ASSIGNMENT_HISTORY}) AS can_confirm_primary
+                (u.role='employee' AND u.enabled=1 AND NOT {HAS_ASSIGNMENT_HISTORY}) AS can_confirm_primary,
+                (u.role='manager' AND u.enabled=1 AND (c.user_id IS NULL OR c.revoked_at IS NOT NULL))
+                    AS needs_mfa_authorization
                 FROM store_memberships m JOIN users u ON u.id=m.user_id
                 LEFT JOIN employment_assignments a ON a.membership_id=m.id AND a.employee_id=u.employee_id
+                LEFT JOIN mfa_credentials c ON c.user_id=u.id
                 WHERE m.store_id=%s AND u.role IN ('employee','manager') ORDER BY u.username,m.id""", (actor.id,store))
             return {"mode": MODE, "memberships": [
                 {**row, "primary_confirmed": bool(row["primary_confirmed"]),
                  "can_confirm_primary": bool(row["can_confirm_primary"]),
                  "account_enabled": bool(row["account_enabled"]),
-                 "can_manage_account": bool(row["can_manage_account"])} for row in cursor.fetchall()
+                 "can_manage_account": bool(row["can_manage_account"]),
+                 "needs_mfa_authorization": bool(row["needs_mfa_authorization"])} for row in cursor.fetchall()
             ]}
 
     @app.post("/api/work/stores/{store}/memberships/{identifier}/account", dependencies=[Depends(require_origin)])
     def change_account(store: Slug, identifier: int, body: ChangeAccount, request: Request):
         with work_transaction(settings) as cursor:
-            actor = resolve(cursor, request)
-            if actor.role != "owner":
-                raise HTTPException(403)
-            owned_stores = {row["id"] for row in memberships(cursor, actor, lock=True)}
-            if store not in owned_stores:
-                raise HTTPException(404)
-            member, locked = lock_managed_membership(cursor, store, identifier)
-            if any(item["store_id"] not in owned_stores for item in locked):
-                raise HTTPException(404)
+            actor, member = owner_managed_account(cursor, request, store, identifier)
             reserve_access_command(cursor, actor, "account", store, identifier, body)
             was_enabled = bool(member["enabled"])
             if body.enabled != was_enabled:
@@ -351,6 +362,27 @@ def register_work_ledger(app, settings):
             result = {"mode": MODE, "enabled": body.enabled}
             save_receipt(cursor, actor, body.request_key, result)
             return result
+
+    @app.post("/api/work/stores/{store}/memberships/{identifier}/mfa-reset", dependencies=[Depends(require_origin)])
+    def reset_mfa(store: Slug, identifier: int, body: Command, request: Request):
+        with work_transaction(settings) as cursor:
+            actor, member = owner_managed_account(cursor, request, store, identifier)
+            if member["role"] != "manager":
+                raise HTTPException(404)
+            reserve_access_command(cursor, actor, "mfa_reset", store, identifier, body)
+            reset_manager_mfa(cursor, request, actor.id, member["user_id"])
+            result = {"mode": MODE, "reset": True}
+            save_receipt(cursor, actor, body.request_key, result)
+            return result
+
+    @app.post("/api/work/stores/{store}/memberships/{identifier}/mfa-enrollment", dependencies=[Depends(require_origin)])
+    def authorize_manager(store: Slug, identifier: int, request: Request):
+        with work_transaction(settings) as cursor:
+            actor, member = owner_managed_account(cursor, request, store, identifier)
+            if member["role"] != "manager" or not member["enabled"]:
+                raise HTTPException(404)
+            code = issue_enrollment(cursor, member["user_id"], "manager", request.state.request_id, issuer=actor.id)
+        return {"mode": MODE, "enrollment_code": code}
 
     @app.post("/api/work/stores/{store}/memberships/{identifier}/primary", dependencies=[Depends(require_origin)])
     def confirm_primary(store: Slug, identifier: int, body: AccessReason, request: Request):

@@ -271,6 +271,10 @@ class AccountConcurrencyTests(AccountFixture):
             db.execute("DELETE FROM record_audit_logs WHERE actor_id=%s", (user,))
             db.execute("DELETE FROM record_requests WHERE actor_id=%s", (user,))
             db.execute("DELETE FROM staff_sessions WHERE user_id=%s", (user,))
+            db.execute("DELETE FROM mfa_audit_logs WHERE actor_id=%s OR target_id=%s", (user, user))
+            for table in ("mfa_challenges", "mfa_recovery_codes", "mfa_credentials", "mfa_attempt_state"):
+                db.execute(f"DELETE FROM {table} WHERE user_id=%s", (user,))
+            db.execute("DELETE FROM mfa_enrollment_authorizations WHERE target_user_id=%s OR issued_by=%s", (user, user))
             db.execute("DELETE FROM store_memberships WHERE user_id=%s", (user,))
             db.execute("DELETE FROM users WHERE id=%s", (user,))
 

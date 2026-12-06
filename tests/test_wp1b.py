@@ -26,7 +26,8 @@ class LifecycleRequestTests(unittest.TestCase):
 
 class LiveSessionTests(unittest.TestCase):
     def setUp(self):
-        self.request = SimpleNamespace(cookies={COOKIE: "a" * 43})
+        self.request = SimpleNamespace(cookies={COOKIE: "a" * 43},
+            app=SimpleNamespace(state=SimpleNamespace(work_mfa=SimpleNamespace(identifier="synthetic"))))
         self.account = {"id": 42, "username": "demo-review", "role": "manager", "employee_id": None}
         self.cursor = Mock()
 

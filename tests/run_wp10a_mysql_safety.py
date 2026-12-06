@@ -65,6 +65,7 @@ class PrivateMySQL:
         self.origin = f"https://{HOST}:{self.web_port}"
         self.db_passwords = {name: token_hex(24) for name in ("root", RUNTIME, OPERATOR)}
         self.marker = token_hex(16)
+        self.mfa_key = token_hex(32)
         fixture = json.loads((PROJECT / "app/fixtures/v2-ledgers.json").read_text(encoding="utf-8"))
         accounts = ["demo-owner", "demo-manager"]
         accounts.extend(f"demo-{employee['id']}" for store in fixture for employee in store["employees"])
@@ -73,7 +74,7 @@ class PrivateMySQL:
         self.verified = False
 
     def redact(self, message):
-        for value in (*self.db_passwords.values(), self.marker, *self.account_passwords.values()):
+        for value in (*self.db_passwords.values(), self.marker, self.mfa_key, *self.account_passwords.values()):
             message = message.replace(value, "[redacted]")
         return message
 
@@ -167,6 +168,7 @@ class PrivateMySQL:
             BL1_TEST_MIGRATION_PASSWORD=self.db_passwords[OPERATOR],
             BL1_TEST_ACCOUNT_PASSWORDS=json.dumps(self.account_passwords), BL1_TEST_PYTHON=sys.executable,
             BL1_TEST_WEB_CERT=str(self.cert), BL1_TEST_WEB_KEY=str(self.key),
+            BL1_MFA_KEY=self.mfa_key, BL1_MFA_KEY_ID="synthetic",
         )
 
     @contextmanager
@@ -179,10 +181,14 @@ class PrivateMySQL:
             yield cursor
 
     def version_one_catalog(self, name):
+        return self.catalog_through(name, 1)
+
+    def catalog_through(self, name, version):
         catalog = self.temp / name
         catalog.mkdir()
-        for path in MIGRATIONS.glob("001_work.*"):
-            shutil.copyfile(path, catalog / path.name)
+        for number in range(1, version + 1):
+            for path in MIGRATIONS.glob(f"{number:03d}_*"):
+                shutil.copyfile(path, catalog / path.name)
         return catalog
 
     def reset(self, *, migrate=True, seed=False, directory=MIGRATIONS):
@@ -209,8 +215,20 @@ class PrivateMySQL:
             "record_audit_logs": "INSERT", "record_requests": "INSERT, UPDATE",
             "service_records": "INSERT, UPDATE", "store_memberships": "UPDATE",
         }
-        if any("employment_assignments" in item.tables for item in load_migrations(directory)):
+        tables = {table for migration in load_migrations(directory) for table in migration.tables}
+        if "employment_assignments" in tables:
             grants_by_table["employment_assignments"] = "INSERT"
+        if "mfa_credentials" in tables:
+            grants_by_table.update(
+                mfa_credentials="INSERT, UPDATE (generation, secret_box, key_id, enrolled_at, last_step, revoked_at)",
+                mfa_challenges="INSERT, DELETE, UPDATE (attempts, verified_step, recovery_hashes)",
+                mfa_recovery_codes="INSERT, DELETE, UPDATE (consumed_at)",
+                mfa_audit_logs="INSERT",
+                mfa_attempt_state="INSERT, DELETE, UPDATE (consecutive_failures, cooldown_until, last_failure_at, authenticator_locked)",
+                mfa_bootstrap="UPDATE (closed_at)",
+                mfa_enrollment_authorizations="INSERT, UPDATE (consumed_at, revoked_at)",
+                mfa_recovery_reservations="INSERT",
+            )
         with self.sql() as cursor:
             for table, grants in grants_by_table.items():
                 cursor.execute(f"GRANT {grants} ON {DATABASE}.{table} TO '{RUNTIME}'@'localhost'")
@@ -513,6 +531,7 @@ class MySQLSafetyTests(unittest.TestCase):
 class PrimaryAssignmentMigrationTests(unittest.TestCase):
     def test_002_upgrades_001_without_inferring_assignment_history_or_rewriting_records(self):
         legacy = self.db.version_one_catalog("wp1a_upgrade_001")
+        v2 = self.db.catalog_through("wp1a_upgrade_002", 2)
         self.db.reset(directory=legacy)
         operator = work_db.WorkSettings.from_test_environ(migration=True)
         with patch("app.work_db.load_migrations", return_value=load_migrations(legacy)):
@@ -529,24 +548,96 @@ class PrimaryAssignmentMigrationTests(unittest.TestCase):
             cursor.execute("SELECT * FROM service_records")
             original = cursor.fetchall()
             self.assertEqual(len(original), 1)
-        status = work_db.migration_status(operator)
+        status = work_db.migration_status(operator, directory=v2)
         self.assertEqual([item.name for item in status.pending], ["002_employment_assignments"])
         self.assertEqual(status.version, 1)
         with self.assertRaisesRegex(MigrationError, "Enter maintenance"):
-            work_db.migrate(operator)
-        work_db.migration_maintenance(operator)
-        applied = work_db.migrate(operator)
+            work_db.migrate(operator, directory=v2)
+        work_db.migration_maintenance(operator, directory=v2)
+        applied = work_db.migrate(operator, directory=v2)
         self.assertEqual((applied.version, applied.mode, applied.pending), (2, "open", ()))
         self.assertEqual(applied.applied[0], status.applied[0])
-        self.assertEqual(work_db.migrate(operator).applied, applied.applied)
-        with work_db.synthetic_test_transaction(operator) as cursor:
+        self.assertEqual(work_db.migrate(operator, directory=v2).applied, applied.applied)
+        with patch("app.work_db.load_migrations", return_value=load_migrations(v2)), \
+                work_db.synthetic_test_transaction(operator) as cursor:
             cursor.execute("SELECT * FROM service_records")
             self.assertEqual(cursor.fetchall(), original)
             cursor.execute("SELECT COUNT(*) AS n FROM employment_assignments")
             self.assertEqual(cursor.fetchone(), {"n": 0})
 
 
+class MfaMigrationTests(unittest.TestCase):
+    def test_003_resumes_verified_prefix_and_preserves_existing_employee_session(self):
+        from app import work_migrations
+        from app.main import create_app
+        from app.work_auth import COOKIE, token_hash
+        from secrets import token_urlsafe
+
+        v2 = self.db.catalog_through("mfa_upgrade_002", 2)
+        self.db.reset(directory=v2)
+        operator = work_db.WorkSettings.from_test_environ(migration=True)
+        identities = {name: token_urlsafe(32) for name in ("demo-owner", "demo-jc-01")}
+        with patch("app.work_db.load_migrations", return_value=load_migrations(v2)):
+            work_seed.seed(operator, self.db.account_passwords)
+            with work_db.synthetic_test_transaction(operator) as cursor:
+                for user, cookie in identities.items():
+                    cursor.execute("""INSERT INTO staff_sessions(token_hash,user_id,expires_at)
+                        SELECT %s,id,%s FROM users WHERE username=%s""", (token_hash(cookie), int(time.time())+600, user))
+
+        previous = work_db.migration_status(operator)
+        self.assertEqual((previous.version, [item.name for item in previous.pending]), (2, ["003_admin_mfa"]))
+        with self.assertRaisesRegex(MigrationError, "Enter maintenance"):
+            work_db.migrate(operator)
+        work_db.migration_maintenance(operator)
+        apply = work_migrations._apply_ddl
+
+        class InterruptBeforeThirdTable:
+            def __init__(self, cursor):
+                self.cursor = cursor
+
+            def __getattr__(self, name):
+                return getattr(self.cursor, name)
+
+            def execute(self, statement, *args):
+                if statement.startswith("CREATE TABLE mfa_challenges"):
+                    raise pymysql.OperationalError(2013, "Synthetic structural interruption")
+                return self.cursor.execute(statement, *args)
+
+        def interrupt(connection, cursor, migration, interrupted):
+            apply(connection, InterruptBeforeThirdTable(cursor), migration, interrupted)
+
+        with patch("app.work_migrations._apply_ddl", side_effect=interrupt):
+            with self.assertRaisesRegex(MigrationError, "003_admin_mfa"):
+                work_db.migrate(operator)
+        interrupted = work_db.migration_status(operator)
+        self.assertEqual((interrupted.version, interrupted.mode, interrupted.interrupted.name),
+                         (2, "maintenance", "003_admin_mfa"))
+        with self.assertRaises(work_db.DatabaseUnavailable):
+            with work_db.work_transaction(operator):
+                self.fail("A partial MFA migration allowed business access.")
+        final = work_db.migrate(operator)
+        self.assertEqual((final.version, final.mode, final.pending), (3, "open", ()))
+        self.assertEqual(final.applied[:2], previous.applied)
+        self.assertEqual(work_db.migrate(operator).applied, final.applied)
+        with self.db.sql() as cursor:
+            cursor.execute("SELECT mfa_generation FROM staff_sessions")
+            self.assertEqual(cursor.fetchall(), [{"mfa_generation": None}, {"mfa_generation": None}])
+
+        async def check_sessions():
+            settings = work_db.WorkSettings.from_test_environ()
+            app = create_app(settings)
+            for user, expected in (("demo-owner", 401), ("demo-jc-01", 200)):
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=settings.origin,
+                                             cookies={COOKIE: identities[user]}) as client:
+                    self.assertEqual((await client.get("/api/auth/session")).status_code, expected)
+
+        asyncio.run(check_sessions())
+
+
 def run_suite(db, name, suite):
+    if name in ("MFA_P1_01_LIMIT_MYSQL", "MFA_P1_02_AUTHORIZATION_MYSQL"):
+        for test in suite:
+            test.db = db
     stream = io.StringIO()
     result = unittest.TextTestRunner(stream=stream, verbosity=2).run(suite)
     print(db.redact(stream.getvalue()), end="", flush=True)
@@ -558,6 +649,12 @@ def run_suite(db, name, suite):
 def run(db):
     from test_wp1a_p1_mysql import AssignmentEvidenceTests, PrimaryResolutionTests
     from test_wp1b_mysql import AccountConcurrencyTests, AccountLifecycleTests, SessionRevocationTests
+    from test_wp1b_mfa_mysql import (
+        MfaConcurrencyTests, MfaEnrollmentTests, MfaLoginTests, MfaRecoveryTests, MfaResetTests,
+    )
+    from test_wp1b_mfa_p1_mysql import (
+        MfaAccountLimitTests, MfaBindingAuthorizationTests, MfaRecoveryReservationTests,
+    )
 
     db.reset(seed=True)
     existing = unittest.TestLoader().discover(str(PROJECT / "tests"), pattern="test_work_ledger.py")
@@ -577,6 +674,14 @@ def run(db):
     lifecycle_ok = run_suite(db, "WP1B_ACCOUNT_MYSQL", loader.loadTestsFromTestCase(AccountLifecycleTests))
     revocation_ok = run_suite(db, "WP1B_SESSION_MYSQL", loader.loadTestsFromTestCase(SessionRevocationTests))
     concurrency_ok = run_suite(db, "WP1B_CONCURRENCY_MYSQL", loader.loadTestsFromTestCase(AccountConcurrencyTests))
+    mfa_ok = [
+        run_suite(db, f"MFA_{name}_MYSQL", loader.loadTestsFromTestCase(group))
+        for name, group in (("ENROLLMENT", MfaEnrollmentTests), ("LOGIN", MfaLoginTests),
+                            ("RECOVERY", MfaRecoveryTests), ("RESET", MfaResetTests),
+                            ("CONCURRENCY", MfaConcurrencyTests), ("P1_01_LIMIT", MfaAccountLimitTests),
+                            ("P1_02_AUTHORIZATION", MfaBindingAuthorizationTests),
+                            ("P1_03_RESERVATION", MfaRecoveryReservationTests))
+    ]
     suite = unittest.TestLoader().loadTestsFromTestCase(MySQLSafetyTests)
     for test in suite:
         test.db = db
@@ -585,8 +690,12 @@ def run(db):
     for test in upgrade:
         test.db = db
     upgrade_ok = run_suite(db, "WP1A_MIGRATION", upgrade)
+    mfa_upgrade = loader.loadTestsFromTestCase(MfaMigrationTests)
+    for test in mfa_upgrade:
+        test.db = db
+    mfa_upgrade_ok = run_suite(db, "MFA_MIGRATION", mfa_upgrade)
     return all((regressions_ok, precheck_ok, primary_ok, resolution_ok, evidence_ok,
-                lifecycle_ok, revocation_ok, concurrency_ok, safety_ok, upgrade_ok))
+                lifecycle_ok, revocation_ok, concurrency_ok, safety_ok, upgrade_ok, *mfa_ok, mfa_upgrade_ok))
 
 
 def main():

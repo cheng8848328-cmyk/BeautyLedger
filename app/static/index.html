@@ -30,6 +30,7 @@
       </div>
       <div class="account-bar">
         <span class="environment" id="environment-label">TEST_ONLY · 合成数据</span>
+        <button id="replace-authenticator" class="local-link" type="button" hidden>更换验证器</button>
         <button id="logout-button" class="local-link logout-button" type="button" hidden>退出</button>
       </div>
     </div>
@@ -42,8 +43,21 @@
         <p class="identity" id="login-hint">使用合成测试账号 employee、manager 或 owner。</p>
         <label>账号<input id="username" name="username" autocomplete="username" required maxlength="48"></label>
         <label><span id="password-label">测试密码</span><input id="password" name="password" type="password" autocomplete="current-password" required maxlength="128"></label>
+        <label id="binding-code-label" hidden>一次性设置授权<input id="binding-code" maxlength="64" autocomplete="off" spellcheck="false"></label>
         <button class="login-submit" type="submit">登录</button>
+        <button id="recover-authenticator" class="local-link" type="submit" hidden>更换管理员验证器</button>
         <p id="login-error" role="alert" hidden></p>
+      </form>
+      <form id="identity-form" class="panel login-form" hidden>
+        <h2 id="identity-heading">身份验证</h2>
+        <p id="identity-help"></p>
+        <label id="identity-key-label" hidden>设置密钥<input id="identity-key" readonly autocomplete="off" spellcheck="false"></label>
+        <label id="identity-code-label"><span id="identity-code-title">验证码或恢复代码</span><input id="identity-code" autocomplete="one-time-code" maxlength="40"></label>
+        <ol id="identity-recovery-codes" hidden></ol>
+        <label id="identity-saved-label" hidden><input id="identity-saved" type="checkbox"> 我已保存恢复代码</label>
+        <p id="identity-error" role="alert" hidden></p>
+        <button class="login-submit" type="submit">继续</button>
+        <button id="identity-cancel" class="local-link" type="button">返回登录</button>
       </form>
     </main>
     <noscript><p class="load-message">请使用启用 JavaScript 的 Edge 或 Chrome 打开本页。</p></noscript>

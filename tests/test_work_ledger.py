@@ -1,9 +1,11 @@
 """Real MySQL integration tests. An explicitly marked synthetic test schema is mandatory."""
 
 import asyncio
+from base64 import b32decode
 from dataclasses import replace
 import json
 import os
+from time import time
 import unittest
 from unittest.mock import patch
 from uuid import uuid4
@@ -13,6 +15,8 @@ import pymysql
 
 from app.main import TEST_RUN_HEADER, create_app
 from app.work_auth import COOKIE
+from app.work_mfa_crypto import PERIOD, totp
+from app.work_mfa_policy import issue_owner_bootstrap
 from app.work_db import (
     HOST, DatabaseUnavailable, TestDatabaseConfigurationError, WorkSettings, migrate,
     synthetic_test_transaction, verify_test_database,
@@ -52,23 +56,66 @@ class WorkLedgerFixture(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         with synthetic_test_transaction(self.operator) as db:
             for table in ("record_audit_logs", "record_requests", "service_records", "staff_sessions", "login_limits",
-                          "employment_assignments"):
+                          "employment_assignments", "mfa_audit_logs", "mfa_challenges",
+                          "mfa_recovery_codes", "mfa_credentials", "mfa_attempt_state",
+                          "mfa_enrollment_authorizations", "mfa_bootstrap"):
                 db.execute(f"DELETE FROM {table}")
             db.execute("UPDATE users SET enabled=1")
             db.execute("UPDATE store_memberships SET active=1")
         self.app = create_app(self.settings)
+        self.mfa_clock = int(time())
+        self.mfa_secrets = {}
+        self.enrollment_issuer = None
+        self.enterContext(patch("app.work_mfa_crypto.now_seconds", side_effect=lambda: self.mfa_clock))
 
-    def client(self, app=None, cookies=None):
+    def client(self, app=None, cookies=None, *, source="127.0.0.1"):
         target = app or self.app
-        client = httpx.AsyncClient(transport=httpx.ASGITransport(app=target),
+        client = httpx.AsyncClient(transport=httpx.ASGITransport(app=target, client=(source, 123)),
                                    base_url=self.settings.origin, cookies=cookies,
                                    headers={TEST_RUN_HEADER: target.state.work_test_run})
         self.addAsyncCleanup(client.aclose)
         return client
 
-    async def login(self, client, username="demo-jc-01", password=None):
+    async def password_login(self, client, username="demo-jc-01", password=None, **options):
         return await self.post(client, "/api/auth/login", {"username":username,
-            "password": self.passwords[username] if password is None else password})
+            "password": self.passwords[username] if password is None else password, **options})
+
+    async def enrollment_grant(self, username):
+        if username == "demo-owner":
+            with synthetic_test_transaction(self.operator) as db:
+                return issue_owner_bootstrap(db, username, uuid4().hex)
+        if self.enrollment_issuer is None:
+            self.enrollment_issuer = await self.signed("demo-owner")
+        if username == "demo-manager":
+            row = self.read("""SELECT m.id FROM store_memberships m JOIN users u ON u.id=m.user_id
+                WHERE m.store_id=%s AND u.username=%s""", (STORE, username))[0]
+            response = await self.post(self.enrollment_issuer,
+                f"/api/work/stores/{STORE}/memberships/{row['id']}/mfa-enrollment", {})
+        else:
+            response = await self.post(self.enrollment_issuer, "/api/auth/mfa/owner-enrollment", {"username":username})
+        self.assertEqual(response.status_code, 200)
+        return response.json()["enrollment_code"]
+
+    def next_code(self, secret):
+        self.mfa_clock += PERIOD
+        return totp(secret, self.mfa_clock // PERIOD)
+
+    async def login(self, client, username="demo-jc-01", password=None):
+        result = await self.password_login(client, username, password)
+        if result.status_code != 200 or not (step := result.json().get("auth_step")):
+            return result
+        if step == "enrollment_authorization_required":
+            code = await self.enrollment_grant(username)
+            result = await self.password_login(client, username, password, enrollment_code=code)
+            self.assertEqual(result.status_code, 200)
+            step = result.json().get("auth_step")
+        if step == "setup":
+            self.mfa_secrets[username] = b32decode(result.json()["setup_key"])
+        secret = self.mfa_secrets[username]
+        result = await self.post(client, "/api/auth/mfa/verify", {"code": self.next_code(secret)})
+        if result.status_code == 200 and result.json().get("auth_step") == "save_codes":
+            result = await self.post(client, "/api/auth/mfa/confirm", {"saved": True})
+        return result
 
     async def signed(self, username="demo-jc-01"):
         client = self.client()
@@ -240,7 +287,8 @@ class WorkLedgerTests(WorkLedgerFixture):
     def test_foreign_key_and_append_only_audit_runtime_permissions(self):
         with self.assertRaises(DatabaseUnavailable) as invalid:
             with synthetic_test_transaction(self.settings) as db:
-                db.execute("INSERT INTO staff_sessions VALUES (%s,%s,%s)",(bytes(32),999999999,9999999999))
+                db.execute("INSERT INTO staff_sessions(token_hash,user_id,expires_at) VALUES (%s,%s,%s)",
+                           (bytes(32),999999999,9999999999))
         self.assertEqual(invalid.exception.__cause__.args[0],1452)
         for statement in ("UPDATE record_audit_logs SET reason='fake'", "DELETE FROM record_audit_logs"):
             with self.assertRaises(DatabaseUnavailable) as denied:

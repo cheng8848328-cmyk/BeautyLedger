@@ -217,24 +217,38 @@ const workLedger = (() => {
         const update = addText(line,"button",member.active ? "停用门店访问" : "恢复门店访问","local-link");
         const account = member.can_manage_account
           ? addText(line,"button",member.account_enabled ? "停用账号" : "恢复账号","local-link") : null;
-        const actions = [confirm, update, account].filter(Boolean);
+        const reset = member.role === "manager" && member.can_manage_account && !member.needs_mfa_authorization
+          ? addText(line,"button","重置身份验证","local-link") : null;
+        const grant = member.can_manage_account && member.needs_mfa_authorization
+          ? addText(line,"button","发放一次性设置授权","local-link") : null;
+        if (reset) reset.formNoValidate = true;
+        if (grant) grant.formNoValidate = true;
+        const actions = [confirm, update, account, reset, grant].filter(Boolean);
         for (const action of actions) action.type = "submit";
         line.addEventListener("submit",async event => {
           event.preventDefault();
           if (state !== current) return;
           const confirming = confirm !== null && event.submitter === confirm;
           const changingAccount = account !== null && event.submitter === account;
+          const resetting = reset !== null && event.submitter === reset;
+          const granting = grant !== null && event.submitter === grant;
+          if (resetting && !window.confirm("重置后，这位店长需要重新登录并设置身份验证器。继续？")) return;
+          if (granting && !window.confirm("已确认是这位店长本人，可以通过独立渠道交付设置授权？")) return;
           const path = `${current.base}/memberships/${member.id}`
-            + (confirming ? "/primary" : changingAccount ? "/account" : "");
-          const payload = {reason:input.value};
-          if (!confirming) payload.request_key = crypto.randomUUID().replaceAll("-", "");
+            + (confirming ? "/primary" : changingAccount ? "/account" : resetting ? "/mfa-reset" : granting ? "/mfa-enrollment" : "");
+          const payload = resetting || granting ? {} : {reason:input.value};
+          if (!confirming && !granting) payload.request_key = crypto.randomUUID().replaceAll("-", "");
           if (changingAccount) payload.enabled = !member.account_enabled;
-          else if (!confirming) payload.active = !member.active;
+          else if (!confirming && !resetting && !granting) payload.active = !member.active;
           for (const action of actions) action.disabled = true;
           try {
-            await api(path, {method:"POST",body:payload});
+            const result = await api(path, {method:"POST",body:payload});
             if (state !== current) return;
-            if (changingAccount) notice(payload.enabled ? "账号已恢复。请让对方重新登录。" : "账号已停用。");
+            if (granting) {
+              window.prompt("请通过独立渠道交给店长本人。此授权十分钟内有效，只显示这一次。", result.enrollment_code);
+              notice("已发放一次性设置授权。");
+            } else if (resetting) notice("身份验证已重置。请为店长发放新的设置授权。");
+            else if (changingAccount) notice(payload.enabled ? "账号已恢复。请让对方重新登录。" : "账号已停用。");
             else notice(confirming ? "已确认该员工的主店。" : "门店访问权限已更新。");
             await loadPermissions();
           } catch (error) {
