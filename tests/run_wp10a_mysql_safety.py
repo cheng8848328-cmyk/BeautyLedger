@@ -59,6 +59,7 @@ class PrivateMySQL:
         self.temp, self.mysqld, self.openssl, self.node = temp, mysqld, openssl, node
         self.data = temp / "data"
         self.cert, self.key, self.init = (temp / name for name in ("server.pem", "key.pem", "init.sql"))
+        self.pid_file = temp / "mysql.pid"
         self.port = reserve_port()
         self.web_port = reserve_port()
         if self.port == self.web_port:
@@ -108,8 +109,11 @@ class PrivateMySQL:
 
     def start(self):
         args = self._initialize()
+        if os.name == "nt":
+            # Own the serving process directly so forced teardown cannot leave a child behind.
+            args.append("--no-monitor")
         self.process = subprocess.Popen(
-            [*args, f"--bind-address={HOST}", f"--port={self.port}", f"--pid-file={self.temp / 'mysql.pid'}",
+            [*args, f"--bind-address={HOST}", f"--port={self.port}", f"--pid-file={self.pid_file}",
              "--require-secure-transport=ON", f"--ssl-ca={self.cert}", f"--ssl-cert={self.cert}",
              f"--ssl-key={self.key}", f"--init-file={self.init}"],
             cwd=self.temp, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=WINDOW_FLAGS,
@@ -120,13 +124,16 @@ class PrivateMySQL:
                 self.admin = pymysql.connect(
                     host=HOST, port=self.port, user="root", password=self.db_passwords["root"],
                     ssl_ca=str(self.cert), ssl_verify_cert=True, ssl_verify_identity=True,
-                    connect_timeout=1, read_timeout=5, cursorclass=DictCursor, autocommit=True,
+                    # This test-only connection also performs scratch database DDL on hosted Windows.
+                    connect_timeout=1, read_timeout=30, cursorclass=DictCursor, autocommit=True,
                 )
                 break
             except pymysql.OperationalError:
                 time.sleep(0.2)
         if self.admin is None:
             raise RuntimeError("Disposable MySQL did not accept the pinned TLS identity.")
+        if self.pid_file.read_text(encoding="ascii").strip() != str(self.process.pid):
+            raise RuntimeError("The scratch PID file does not match the owned MySQL process.")
         with self.admin.cursor() as cursor:
             self._verify_owner(cursor)
         self.verified = True
@@ -146,12 +153,13 @@ class PrivateMySQL:
         try:
             if self.admin is not None:
                 try:
-                    if self.verified and self.process.poll() is None:
+                    if self.admin.open and self.verified and self.process.poll() is None:
                         with self.admin.cursor() as cursor:
                             self._verify_owner(cursor)
                             cursor.execute("SHUTDOWN")
                 finally:
-                    self.admin.close()
+                    if self.admin.open:
+                        self.admin.close()
         finally:
             if self.process is not None and self.process.poll() is None:
                 try:
