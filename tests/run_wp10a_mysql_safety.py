@@ -29,6 +29,7 @@ PROJECT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT))
 
 from app import work_db, work_seed
+from app.work_mfa_policy import issue_owner_bootstrap
 from app.work_migrations import MIGRATIONS, STATE_ERROR, MigrationError, load_migrations
 
 HOST = "127.0.0.1"
@@ -37,6 +38,7 @@ RUNTIME = "bl1_wp_test_runtime"
 OPERATOR = "bl1_wp_test_operator"
 PREFIX = "beautyledger-wp10a-"
 WINDOW_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+FIXTURE_DDL_TIMEOUT = 30
 
 
 def reserve_port():
@@ -58,6 +60,7 @@ class PrivateMySQL:
         self.temp, self.mysqld, self.openssl, self.node = temp, mysqld, openssl, node
         self.data = temp / "data"
         self.cert, self.key, self.init = (temp / name for name in ("server.pem", "key.pem", "init.sql"))
+        self.pid_file = temp / "mysql.pid"
         self.port = reserve_port()
         self.web_port = reserve_port()
         if self.port == self.web_port:
@@ -78,9 +81,9 @@ class PrivateMySQL:
             message = message.replace(value, "[redacted]")
         return message
 
-    def command(self, args, *, timeout=30):
+    def command(self, args, *, timeout=30, env=None):
         return subprocess.run(args, cwd=PROJECT, text=True, encoding="utf-8", errors="replace",
-                              capture_output=True, timeout=timeout, creationflags=WINDOW_FLAGS)
+                              capture_output=True, timeout=timeout, creationflags=WINDOW_FLAGS, env=env)
 
     def _initialize(self):
         self.data.mkdir()
@@ -107,8 +110,11 @@ class PrivateMySQL:
 
     def start(self):
         args = self._initialize()
+        if os.name == "nt":
+            # Own the serving process directly so forced teardown cannot leave a child behind.
+            args.append("--no-monitor")
         self.process = subprocess.Popen(
-            [*args, f"--bind-address={HOST}", f"--port={self.port}", f"--pid-file={self.temp / 'mysql.pid'}",
+            [*args, f"--bind-address={HOST}", f"--port={self.port}", f"--pid-file={self.pid_file}",
              "--require-secure-transport=ON", f"--ssl-ca={self.cert}", f"--ssl-cert={self.cert}",
              f"--ssl-key={self.key}", f"--init-file={self.init}"],
             cwd=self.temp, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=WINDOW_FLAGS,
@@ -119,13 +125,16 @@ class PrivateMySQL:
                 self.admin = pymysql.connect(
                     host=HOST, port=self.port, user="root", password=self.db_passwords["root"],
                     ssl_ca=str(self.cert), ssl_verify_cert=True, ssl_verify_identity=True,
-                    connect_timeout=1, read_timeout=5, cursorclass=DictCursor, autocommit=True,
+                    # This test-only connection also performs scratch database DDL on hosted Windows.
+                    connect_timeout=1, read_timeout=FIXTURE_DDL_TIMEOUT, cursorclass=DictCursor, autocommit=True,
                 )
                 break
             except pymysql.OperationalError:
                 time.sleep(0.2)
         if self.admin is None:
             raise RuntimeError("Disposable MySQL did not accept the pinned TLS identity.")
+        if self.pid_file.read_text(encoding="ascii").strip() != str(self.process.pid):
+            raise RuntimeError("The scratch PID file does not match the owned MySQL process.")
         with self.admin.cursor() as cursor:
             self._verify_owner(cursor)
         self.verified = True
@@ -145,12 +154,13 @@ class PrivateMySQL:
         try:
             if self.admin is not None:
                 try:
-                    if self.verified and self.process.poll() is None:
+                    if self.admin.open and self.verified and self.process.poll() is None:
                         with self.admin.cursor() as cursor:
                             self._verify_owner(cursor)
                             cursor.execute("SHUTDOWN")
                 finally:
-                    self.admin.close()
+                    if self.admin.open:
+                        self.admin.close()
         finally:
             if self.process is not None and self.process.poll() is None:
                 try:
@@ -209,7 +219,17 @@ class PrivateMySQL:
             raise RuntimeError("The reset did not leave a new verified synthetic schema.")
         if not migrate:
             return
-        work_db.migrate(operator, directory=directory)
+        connect = pymysql.connect
+
+        def connect_for_fixture(**options):
+            if (options["host"], options["port"], options["user"], options["database"], options["ssl_ca"]) != (
+                    HOST, self.port, OPERATOR, DATABASE, str(self.cert)):
+                raise RuntimeError("Refusing to provision a different MySQL instance.")
+            # Slow runner storage may delay the DDL that creates this disposable fixture.
+            return connect(**{**options, "read_timeout": FIXTURE_DDL_TIMEOUT})
+
+        with patch.object(pymysql, "connect", new=connect_for_fixture):
+            work_db.migrate(operator, directory=directory)
         grants_by_table = {
             "staff_sessions": "INSERT, DELETE", "login_limits": "INSERT, UPDATE, DELETE",
             "record_audit_logs": "INSERT", "record_requests": "INSERT, UPDATE",
@@ -238,6 +258,20 @@ class PrivateMySQL:
 
     def browser_precheck(self):
         return self.command([self.node, "tests/browser_smoke.cjs", self.origin + "/", "--work", "--precheck"])
+
+    def browser_full(self):
+        operator = work_db.WorkSettings.from_test_environ(migration=True)
+        with work_db.synthetic_test_transaction(operator) as cursor:
+            owner_grant = issue_owner_bootstrap(cursor, "demo-owner", token_hex(16))
+        result = self.command([self.node, "tests/browser_smoke.cjs", self.origin + "/", "--work"],
+                              timeout=240, env={**os.environ, "BL1_TEST_OWNER_ENROLLMENT": owner_grant})
+        print(self.redact(result.stdout.replace(owner_grant, "[redacted]")), end="", flush=True)
+        if result.returncode:
+            print(self.redact(result.stderr.replace(owner_grant, "[redacted]")), end="", flush=True)
+            print("FULL_BROWSER_SMOKE=FAIL", flush=True)
+            return False
+        print("FULL_BROWSER_SMOKE=PASS", flush=True)
+        return True
 
 
 class MySQLSafetyTests(unittest.TestCase):
@@ -657,8 +691,6 @@ def run(db):
     )
 
     db.reset(seed=True)
-    existing = unittest.TestLoader().discover(str(PROJECT / "tests"), pattern="test_work_ledger.py")
-    regressions_ok = run_suite(db, "EXISTING_MYSQL", existing)
     precheck = db.browser_precheck()
     precheck_ok = precheck.returncode == 0 and "INSTANCE_SAFETY_PRECHECK=PASS" in precheck.stdout
     if precheck_ok:
@@ -666,6 +698,9 @@ def run(db):
     else:
         print(db.redact(precheck.stderr or precheck.stdout), end="", flush=True)
         print("INSTANCE_SAFETY_PRECHECK=FAIL", flush=True)
+    browser_ok = db.browser_full() if precheck_ok else False
+    existing = unittest.TestLoader().discover(str(PROJECT / "tests"), pattern="test_work_ledger.py")
+    regressions_ok = run_suite(db, "EXISTING_MYSQL", existing)
     primary = unittest.TestLoader().discover(str(PROJECT / "tests"), pattern="test_wp1a_mysql.py")
     primary_ok = run_suite(db, "WP1A_MYSQL", primary)
     loader = unittest.TestLoader()
@@ -694,7 +729,7 @@ def run(db):
     for test in mfa_upgrade:
         test.db = db
     mfa_upgrade_ok = run_suite(db, "MFA_MIGRATION", mfa_upgrade)
-    return all((regressions_ok, precheck_ok, primary_ok, resolution_ok, evidence_ok,
+    return all((regressions_ok, precheck_ok, browser_ok, primary_ok, resolution_ok, evidence_ok,
                 lifecycle_ok, revocation_ok, concurrency_ok, safety_ok, upgrade_ok, *mfa_ok, mfa_upgrade_ok))
 
 

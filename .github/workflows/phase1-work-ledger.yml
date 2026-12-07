@@ -1,0 +1,107 @@
+name: Phase 1 Work Ledger CI
+
+on:
+  push:
+    branches:
+      - main
+      - integration/phase1-work-ledger
+      - ci/phase1-work-ledger
+  pull_request:
+    branches:
+      - integration/phase1-work-ledger
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: phase1-work-ledger-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-validation:
+    name: Windows · Python 3.12 · MySQL 8.4.13 · Browser
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-test.txt
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install Python dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-test.txt
+          python -m pip check
+      - name: Download and verify MySQL Community 8.4.13
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $archive = Join-Path $env:RUNNER_TEMP 'mysql-8.4.13-winx64.zip'
+          $sources = @(
+            'https://cdn.mysql.com/Downloads/MySQL-8.4/mysql-8.4.13-winx64.zip'
+            'https://cdn.mysql.com/archives/mysql-8.4/mysql-8.4.13-winx64.zip'
+          )
+          foreach ($source in $sources) {
+            curl.exe --fail --silent --show-error --location --proto-redir '=https' --retry 2 --connect-timeout 20 --output $archive $source
+            if ($LASTEXITCODE -eq 0) { break }
+          }
+          if ($LASTEXITCODE -ne 0) { throw 'Could not download the pinned MySQL ZIP from the official CDN.' }
+          $actual = (Get-FileHash -Path $archive -Algorithm MD5).Hash.ToLowerInvariant()
+          $expected = '7b94489d5524dea9b27097068bea25a8'
+          if ($actual -ne $expected) { throw "MySQL ZIP MD5 mismatch: $actual" }
+          Write-Host "MySQL ZIP MD5 verified: $actual"
+          $destination = Join-Path $env:RUNNER_TEMP 'mysql-8.4.13'
+          Expand-Archive -Path $archive -DestinationPath $destination
+          $mysqld = Get-ChildItem -Path $destination -Filter mysqld.exe -Recurse | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $mysqld) { throw 'mysqld.exe was not found.' }
+          'MYSQLD_PATH=' + $mysqld | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          & $mysqld --version
+      - name: Locate OpenSSL and browsers
+        shell: pwsh
+        run: |
+          $openssl = (Get-Command openssl.exe -ErrorAction SilentlyContinue).Source
+          if (-not $openssl) { $candidate = Join-Path $env:ProgramFiles 'Git\usr\bin\openssl.exe'; if (Test-Path $candidate) { $openssl = $candidate } }
+          if (-not $openssl) { throw 'OpenSSL is required.' }
+          $edge = Join-Path ${env:ProgramFiles(x86)} 'Microsoft\Edge\Application\msedge.exe'
+          $chrome = Join-Path $env:ProgramFiles 'Google\Chrome\Application\chrome.exe'
+          if (-not (Test-Path $edge)) { throw 'Microsoft Edge is required.' }
+          if (-not (Test-Path $chrome)) { throw 'Google Chrome is required.' }
+          'OPENSSL_PATH=' + $openssl | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          'BL1_TEST_EDGE=' + $edge | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          'BL1_TEST_CHROME=' + $chrome | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          & $openssl version
+          node --version
+          python --version
+      - name: Run API regression tests
+        shell: pwsh
+        run: python -B -W error -m unittest discover -s tests -p test_api.py -v
+      - name: Run offline database-guard tests
+        shell: pwsh
+        run: python -B -W error -m unittest discover -s tests -p test_wp10a.py -v
+      - name: Run isolated MySQL, migrations, MFA and full browser suites
+        shell: pwsh
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: python -B -W error tests/run_wp10a_mysql_safety.py --mysqld "$env:MYSQLD_PATH" --openssl "$env:OPENSSL_PATH" --node node
+      - name: Upload diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: phase1-work-ledger-windows-diagnostics
+          path: |
+            *.log
+            test-results/**
+          if-no-files-found: ignore
+          retention-days: 14
