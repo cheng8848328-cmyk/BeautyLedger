@@ -43,6 +43,9 @@ const edge = process.env.BL1_TEST_EDGE || join(windowsProgramsX86, "Microsoft", 
 const chrome = process.env.BL1_TEST_CHROME || join(windowsPrograms, "Google", "Chrome", "Application", "chrome.exe");
 const managerRecovery = [];
 const mfaValues = new Set();
+let ownerEnrollment = work ? process.env.BL1_TEST_OWNER_ENROLLMENT : undefined;
+delete process.env.BL1_TEST_OWNER_ENROLLMENT;
+if (ownerEnrollment) mfaValues.add(ownerEnrollment);
 
 function syntheticAuthenticator(key) {
   const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
@@ -208,7 +211,7 @@ async function browserScenario(executable, width, height, touch, target) {
     }
 
     async function evaluate(expression) {
-      const response = await command("Runtime.evaluate", { expression, returnByValue: true });
+      const response = await command("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true });
       if (response.exceptionDetails) throw new Error(JSON.stringify(response.exceptionDetails));
       return response.result.value;
     }
@@ -238,10 +241,55 @@ async function browserScenario(executable, width, height, touch, target) {
       }
     }
 
-    async function login(role, value = password) {
+    async function login(role, value = password, enrollment) {
       await evaluate(element("#username") + ".value = " + JSON.stringify(role));
       await evaluate(element("#password") + ".value = " + JSON.stringify(value));
+      if (enrollment) await evaluate(element("#binding-code") + ".value = " + JSON.stringify(enrollment));
       await click("#login-form button[type=submit]");
+    }
+
+    async function submitFactor(factor) {
+      mfaValues.add(factor);
+      await evaluate(element("#identity-code") + ".value = " + JSON.stringify(factor));
+      await click("#identity-form button[type=submit]");
+    }
+
+    async function enroll(username, grant) {
+      await login(username, accounts[username]);
+      await waitFor(visible("#binding-code"));
+      await login(username, accounts[username], grant);
+      await waitFor(visible("#identity-key"));
+      const key = await evaluate(element("#identity-key") + ".value");
+      mfaValues.add(key);
+      await submitFactor(syntheticAuthenticator(key));
+      await waitFor(visible("#identity-saved"));
+      const codes = await evaluate("[...document.querySelectorAll('#identity-recovery-codes li')].map(row => row.textContent)");
+      for (const code of codes) mfaValues.add(code);
+      assert.equal(codes.length, 8);
+      await click("#identity-saved");
+      await click("#identity-form button[type=submit]");
+      await waitFor(visible("#work-page"));
+      return codes;
+    }
+
+    async function issueManagerEnrollment() {
+      const result = await evaluate(`(async () => {
+        const path = "/api/work/stores/joo-chiat/memberships";
+        const directory = await fetch(path);
+        if (!directory.ok) return { stage: "directory", status: directory.status };
+        const managers = (await directory.json()).memberships.filter(member =>
+          member.username === "demo-manager" && member.needs_mfa_authorization);
+        if (managers.length !== 1) return { stage: "membership", status: managers.length };
+        const grant = await fetch(path + "/" + managers[0].id + "/mfa-enrollment", {
+          method: "POST", headers: { "Content-Type": "application/json" }, body: "{}"
+        });
+        return { stage: "grant", status: grant.status, code: grant.ok ? (await grant.json()).enrollment_code : null };
+      })()`);
+      if (result.code) mfaValues.add(result.code);
+      assert.equal(result.stage, "grant", "The synthetic Manager enrollment target was not found.");
+      assert.equal(result.status, 200, "The synthetic Owner could not issue a Manager grant.");
+      assert.ok(/^[A-Za-z0-9_-]{43}$/.test(result.code), "Invalid synthetic Manager grant.");
+      return result.code;
     }
 
     function textIs(selector, value) {
@@ -297,25 +345,19 @@ async function browserScenario(executable, width, height, touch, target) {
       await waitFor(textIs("#work-message", "已成功提交 1 条服务记录，等待审核。"));
       await click("#logout-button");
       await waitFor(visible("#login-page"));
-      await login("demo-manager", accounts["demo-manager"]);
-      await waitFor(visible("#identity-code"));
-      const needsSetup = await evaluate(visible("#identity-key"));
-      const setupKey = needsSetup ? await evaluate(element("#identity-key") + ".value") : null;
-      if (setupKey) mfaValues.add(setupKey);
-      const factor = needsSetup ? syntheticAuthenticator(setupKey) : managerRecovery.shift();
-      assert.ok(factor, "The full Work browser smoke requires a freshly seeded synthetic Manager.");
-      mfaValues.add(factor);
-      await evaluate(element("#identity-code") + ".value = " + JSON.stringify(factor));
-      await click("#identity-form button[type=submit]");
-      if (needsSetup) {
-        await waitFor(visible("#identity-saved"));
-        const codes = await evaluate("[...document.querySelectorAll('#identity-recovery-codes li')].map(row => row.textContent)");
-        for (const code of codes) {
-          mfaValues.add(code);
-          managerRecovery.push(code);
-        }
-        await click("#identity-saved");
-        await click("#identity-form button[type=submit]");
+      if (ownerEnrollment) {
+        await enroll("demo-owner", ownerEnrollment);
+        const grant = await issueManagerEnrollment();
+        await click("#logout-button");
+        await waitFor(visible("#login-page"));
+        managerRecovery.push(...await enroll("demo-manager", grant));
+        ownerEnrollment = undefined;
+      } else {
+        const factor = managerRecovery.shift();
+        assert.ok(factor, "The synthetic Manager is missing a fresh recovery code.");
+        await login("demo-manager", accounts["demo-manager"]);
+        await waitFor(visible("#identity-code"));
+        await submitFactor(factor);
       }
       await waitFor(textIs("#work-heading", "待审核记录"));
       const contains = JSON.stringify(`SGD ${finalAmount} · 等待审核`);
@@ -433,6 +475,10 @@ async function browserScenario(executable, width, height, touch, target) {
     const target = owned ? await verifyWorkTarget(owned) : undefined;
     if (work) console.log("INSTANCE_SAFETY_PRECHECK=PASS");
     if (work && process.argv[4] === "--precheck") return;
+    if (work) {
+      assert.ok(accounts["demo-owner"] && /^[A-Za-z0-9_-]{43}$/.test(ownerEnrollment),
+        "Run the full Work browser smoke with the disposable MySQL runner and its synthetic Owner grant.");
+    }
     if (!work) {
       const status = await fetch(new URL("/api/health", base), { signal: AbortSignal.timeout(5000) });
       assert.equal((await status.json()).mode, "TEST_ONLY");

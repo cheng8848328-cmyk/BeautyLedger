@@ -29,6 +29,7 @@ PROJECT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT))
 
 from app import work_db, work_seed
+from app.work_mfa_policy import issue_owner_bootstrap
 from app.work_migrations import MIGRATIONS, STATE_ERROR, MigrationError, load_migrations
 
 HOST = "127.0.0.1"
@@ -78,9 +79,9 @@ class PrivateMySQL:
             message = message.replace(value, "[redacted]")
         return message
 
-    def command(self, args, *, timeout=30):
+    def command(self, args, *, timeout=30, env=None):
         return subprocess.run(args, cwd=PROJECT, text=True, encoding="utf-8", errors="replace",
-                              capture_output=True, timeout=timeout, creationflags=WINDOW_FLAGS)
+                              capture_output=True, timeout=timeout, creationflags=WINDOW_FLAGS, env=env)
 
     def _initialize(self):
         self.data.mkdir()
@@ -240,10 +241,15 @@ class PrivateMySQL:
         return self.command([self.node, "tests/browser_smoke.cjs", self.origin + "/", "--work", "--precheck"])
 
     def browser_full(self):
-        result = self.command([self.node, "tests/browser_smoke.cjs", self.origin + "/", "--work"], timeout=240)
+        operator = work_db.WorkSettings.from_test_environ(migration=True)
+        with work_db.synthetic_test_transaction(operator) as cursor:
+            owner_grant = issue_owner_bootstrap(cursor, "demo-owner", token_hex(16))
+        result = self.command([self.node, "tests/browser_smoke.cjs", self.origin + "/", "--work"],
+                              timeout=240, env={**os.environ, "BL1_TEST_OWNER_ENROLLMENT": owner_grant})
         if result.returncode:
-            raise RuntimeError(self.redact(result.stderr or result.stdout or "Full browser smoke failed."))
-        print(self.redact(result.stdout), end="", flush=True)
+            output = result.stderr or result.stdout or "Full browser smoke failed."
+            raise RuntimeError(self.redact(output.replace(owner_grant, "[redacted]")))
+        print(self.redact(result.stdout.replace(owner_grant, "[redacted]")), end="", flush=True)
         print("FULL_BROWSER_SMOKE=PASS", flush=True)
         return True
 
