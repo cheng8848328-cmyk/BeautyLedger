@@ -107,8 +107,9 @@ async function verifyWorkTarget(target) {
   return { certificate: new X509Certificate(certificate), run: health.test_run, signal: target.signal };
 }
 
-async function poll(read, description, signal) {
-  for (let attempt = 0; attempt < 100; attempt++) {
+async function poll(read, description, signal, timeoutMs = 5000) {
+  const deadline = performance.now() + timeoutMs;
+  while (performance.now() < deadline) {
     signal?.throwIfAborted();
     const result = await read();
     signal?.throwIfAborted();
@@ -143,7 +144,7 @@ async function browserScenario(executable, width, height, touch, target) {
   assert.ok(existsSync(executable), "Browser missing: " + executable);
   const temp = await realpath(tmpdir());
   const profile = await mkdtemp(join(temp, "beautyledger-phase1-"));
-  const args = ["--headless=new", "--remote-debugging-port=0", "--no-first-run",
+  const args = ["--headless=new", "--remote-debugging-port=0", "--enable-logging=stderr", "--no-first-run",
     "--no-default-browser-check", "--disable-background-networking", "--disable-extensions",
     "--disable-sync", "--disable-gpu", "--no-proxy-server", "--user-data-dir=" + profile];
   if (work) {
@@ -152,19 +153,33 @@ async function browserScenario(executable, width, height, touch, target) {
   }
   if (process.env.BL1_TEST_NESTED_SANDBOX === "1") args.push("--no-sandbox");
   const browserEnv = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("BL1_")));
+  const browserName = executable === edge ? "Edge" : "Chrome";
   const child = spawn(executable, [...args, "about:blank"],
-                      { env: browserEnv, stdio: ["ignore", "ignore", "ignore"], windowsHide: true });
+                      { env: browserEnv, stdio: ["ignore", "ignore", "pipe"], windowsHide: true });
+  let startupLog = "";
+  let waitingForPort = true;
+  child.stderr.setEncoding("utf8").on("data", chunk => {
+    if (waitingForPort) startupLog = (startupLog + chunk).slice(-4096);
+  });
   let launchError;
   child.on("error", error => { launchError = error; });
   let socket;
   try {
-    const port = await poll(async () => {
-      if (launchError) throw launchError;
-      if (child.exitCode !== null) throw new Error("Browser exited: " + child.exitCode);
-      const content = await readFile(join(profile, "DevToolsActivePort"), "utf8").catch(() => "");
-      const [number, path] = content.trim().split(/\r?\n/);
-      return /^\d+$/.test(number) && path?.startsWith("/devtools/browser/") ? number : null;
-    }, "the browser debugger port", target?.signal);
+    let port;
+    try {
+      port = await poll(async () => {
+        if (launchError) throw launchError;
+        if (child.exitCode !== null) throw new Error("Browser exited: " + child.exitCode);
+        const content = await readFile(join(profile, "DevToolsActivePort"), "utf8").catch(() => "");
+        const [number, path] = content.trim().split(/\r?\n/);
+        if (/^\d+$/.test(number) && path?.startsWith("/devtools/browser/")) return number;
+        return startupLog.match(/^DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)\/devtools\/browser\/[a-f0-9-]+\s*$/m)?.[1];
+      }, `the ${browserName} debugger port at ${width}x${height}`, target?.signal, 25000);
+    } catch (error) {
+      throw new Error(`${browserName} ${width}x${height} startup failed: ${error.message}\n${startupLog}`);
+    } finally {
+      waitingForPort = false;
+    }
     const timeout = AbortSignal.timeout(5000);
     const targets = await (await fetch("http://127.0.0.1:" + port + "/json/list",
       { signal: target ? AbortSignal.any([target.signal, timeout]) : timeout })).json();

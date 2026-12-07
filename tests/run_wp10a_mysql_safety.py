@@ -246,10 +246,11 @@ class PrivateMySQL:
             owner_grant = issue_owner_bootstrap(cursor, "demo-owner", token_hex(16))
         result = self.command([self.node, "tests/browser_smoke.cjs", self.origin + "/", "--work"],
                               timeout=240, env={**os.environ, "BL1_TEST_OWNER_ENROLLMENT": owner_grant})
-        if result.returncode:
-            output = result.stderr or result.stdout or "Full browser smoke failed."
-            raise RuntimeError(self.redact(output.replace(owner_grant, "[redacted]")))
         print(self.redact(result.stdout.replace(owner_grant, "[redacted]")), end="", flush=True)
+        if result.returncode:
+            print(self.redact(result.stderr.replace(owner_grant, "[redacted]")), end="", flush=True)
+            print("FULL_BROWSER_SMOKE=FAIL", flush=True)
+            return False
         print("FULL_BROWSER_SMOKE=PASS", flush=True)
         return True
 
