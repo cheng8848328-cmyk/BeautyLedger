@@ -49,10 +49,19 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $archive = Join-Path $env:RUNNER_TEMP 'mysql-8.4.13-winx64.zip'
-          Invoke-WebRequest -Uri 'https://dev.mysql.com/get/Downloads/MySQL-8.4/mysql-8.4.13-winx64.zip' -OutFile $archive
+          $sources = @(
+            'https://cdn.mysql.com/Downloads/MySQL-8.4/mysql-8.4.13-winx64.zip'
+            'https://cdn.mysql.com/archives/mysql-8.4/mysql-8.4.13-winx64.zip'
+          )
+          foreach ($source in $sources) {
+            curl.exe --fail --silent --show-error --location --proto-redir '=https' --retry 2 --connect-timeout 20 --output $archive $source
+            if ($LASTEXITCODE -eq 0) { break }
+          }
+          if ($LASTEXITCODE -ne 0) { throw 'Could not download the pinned MySQL ZIP from the official CDN.' }
           $actual = (Get-FileHash -Path $archive -Algorithm MD5).Hash.ToLowerInvariant()
           $expected = '7b94489d5524dea9b27097068bea25a8'
           if ($actual -ne $expected) { throw "MySQL ZIP MD5 mismatch: $actual" }
+          Write-Host "MySQL ZIP MD5 verified: $actual"
           $destination = Join-Path $env:RUNNER_TEMP 'mysql-8.4.13'
           Expand-Archive -Path $archive -DestinationPath $destination
           $mysqld = Get-ChildItem -Path $destination -Filter mysqld.exe -Recurse | Select-Object -First 1 -ExpandProperty FullName
