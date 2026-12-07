@@ -38,6 +38,7 @@ RUNTIME = "bl1_wp_test_runtime"
 OPERATOR = "bl1_wp_test_operator"
 PREFIX = "beautyledger-wp10a-"
 WINDOW_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+FIXTURE_DDL_TIMEOUT = 30
 
 
 def reserve_port():
@@ -125,7 +126,7 @@ class PrivateMySQL:
                     host=HOST, port=self.port, user="root", password=self.db_passwords["root"],
                     ssl_ca=str(self.cert), ssl_verify_cert=True, ssl_verify_identity=True,
                     # This test-only connection also performs scratch database DDL on hosted Windows.
-                    connect_timeout=1, read_timeout=30, cursorclass=DictCursor, autocommit=True,
+                    connect_timeout=1, read_timeout=FIXTURE_DDL_TIMEOUT, cursorclass=DictCursor, autocommit=True,
                 )
                 break
             except pymysql.OperationalError:
@@ -218,7 +219,17 @@ class PrivateMySQL:
             raise RuntimeError("The reset did not leave a new verified synthetic schema.")
         if not migrate:
             return
-        work_db.migrate(operator, directory=directory)
+        connect = pymysql.connect
+
+        def connect_for_fixture(**options):
+            if (options["host"], options["port"], options["user"], options["database"], options["ssl_ca"]) != (
+                    HOST, self.port, OPERATOR, DATABASE, str(self.cert)):
+                raise RuntimeError("Refusing to provision a different MySQL instance.")
+            # Slow runner storage may delay the DDL that creates this disposable fixture.
+            return connect(**{**options, "read_timeout": FIXTURE_DDL_TIMEOUT})
+
+        with patch.object(pymysql, "connect", new=connect_for_fixture):
+            work_db.migrate(operator, directory=directory)
         grants_by_table = {
             "staff_sessions": "INSERT, DELETE", "login_limits": "INSERT, UPDATE, DELETE",
             "record_audit_logs": "INSERT", "record_requests": "INSERT, UPDATE",
