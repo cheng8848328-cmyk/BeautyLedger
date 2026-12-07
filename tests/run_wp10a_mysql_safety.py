@@ -239,6 +239,14 @@ class PrivateMySQL:
     def browser_precheck(self):
         return self.command([self.node, "tests/browser_smoke.cjs", self.origin + "/", "--work", "--precheck"])
 
+    def browser_full(self):
+        result = self.command([self.node, "tests/browser_smoke.cjs", self.origin + "/", "--work"], timeout=240)
+        if result.returncode:
+            raise RuntimeError(self.redact(result.stderr or result.stdout or "Full browser smoke failed."))
+        print(self.redact(result.stdout), end="", flush=True)
+        print("FULL_BROWSER_SMOKE=PASS", flush=True)
+        return True
+
 
 class MySQLSafetyTests(unittest.TestCase):
     def setUp(self):
@@ -657,8 +665,6 @@ def run(db):
     )
 
     db.reset(seed=True)
-    existing = unittest.TestLoader().discover(str(PROJECT / "tests"), pattern="test_work_ledger.py")
-    regressions_ok = run_suite(db, "EXISTING_MYSQL", existing)
     precheck = db.browser_precheck()
     precheck_ok = precheck.returncode == 0 and "INSTANCE_SAFETY_PRECHECK=PASS" in precheck.stdout
     if precheck_ok:
@@ -666,6 +672,9 @@ def run(db):
     else:
         print(db.redact(precheck.stderr or precheck.stdout), end="", flush=True)
         print("INSTANCE_SAFETY_PRECHECK=FAIL", flush=True)
+    browser_ok = db.browser_full() if precheck_ok else False
+    existing = unittest.TestLoader().discover(str(PROJECT / "tests"), pattern="test_work_ledger.py")
+    regressions_ok = run_suite(db, "EXISTING_MYSQL", existing)
     primary = unittest.TestLoader().discover(str(PROJECT / "tests"), pattern="test_wp1a_mysql.py")
     primary_ok = run_suite(db, "WP1A_MYSQL", primary)
     loader = unittest.TestLoader()
@@ -694,7 +703,7 @@ def run(db):
     for test in mfa_upgrade:
         test.db = db
     mfa_upgrade_ok = run_suite(db, "MFA_MIGRATION", mfa_upgrade)
-    return all((regressions_ok, precheck_ok, primary_ok, resolution_ok, evidence_ok,
+    return all((regressions_ok, precheck_ok, browser_ok, primary_ok, resolution_ok, evidence_ok,
                 lifecycle_ok, revocation_ok, concurrency_ok, safety_ok, upgrade_ok, *mfa_ok, mfa_upgrade_ok))
 
 
