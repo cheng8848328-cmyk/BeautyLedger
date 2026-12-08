@@ -5,6 +5,7 @@ from base64 import b32decode
 from dataclasses import replace
 import json
 import os
+from threading import Barrier
 from time import time
 import unittest
 from unittest.mock import patch
@@ -13,6 +14,7 @@ from uuid import uuid4
 import httpx
 import pymysql
 
+from app import work_ledger
 from app.main import TEST_RUN_HEADER, create_app
 from app.work_auth import COOKIE
 from app.work_mfa_crypto import PERIOD, totp
@@ -30,7 +32,20 @@ DAY = "2026-11-30"
 BASE = f"/api/work/stores/{STORE}/records"
 
 
+def seed_confirmed_assignments(db):
+    db.execute("""INSERT INTO employment_assignments
+        (membership_id,employee_id,user_id,store_id,confirmed_at,effective_from,start_basis,approved_by)
+        SELECT m.id,u.employee_id,u.id,m.store_id,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6),'SYSTEM_CONFIRMED',o.id
+        FROM users u JOIN store_memberships m ON m.user_id=u.id AND m.active=1
+        JOIN users o ON o.username='demo-owner'
+        WHERE u.role='employee' AND u.enabled=1
+        AND (SELECT COUNT(*) FROM store_memberships other WHERE other.user_id=u.id)=1
+        AND NOT EXISTS (SELECT 1 FROM employment_assignments a WHERE a.employee_id=u.employee_id)""")
+
+
 class WorkLedgerFixture(unittest.IsolatedAsyncioTestCase):
+    confirmed_assignments = False
+
     @classmethod
     def setUpClass(cls):
         cls.settings = WorkSettings.from_test_environ()
@@ -62,6 +77,8 @@ class WorkLedgerFixture(unittest.IsolatedAsyncioTestCase):
                 db.execute(f"DELETE FROM {table}")
             db.execute("UPDATE users SET enabled=1")
             db.execute("UPDATE store_memberships SET active=1")
+            if self.confirmed_assignments:
+                seed_confirmed_assignments(db)
         self.app = create_app(self.settings)
         self.mfa_clock = int(time())
         self.mfa_secrets = {}
@@ -145,6 +162,8 @@ class WorkLedgerFixture(unittest.IsolatedAsyncioTestCase):
 
 
 class WorkLedgerTests(WorkLedgerFixture):
+    confirmed_assignments = True
+
     def test_migration_is_repeatable_and_all_tables_are_innodb(self):
         self.operator.require_synthetic_test()
         migrate(self.operator)
@@ -254,7 +273,15 @@ class WorkLedgerTests(WorkLedgerFixture):
         worker = await self.signed()
         token = self.client(cookies=dict(worker.cookies))
         payload = self.row()
-        left,right = await asyncio.gather(self.post(worker,BASE,payload),self.post(token,BASE,payload))
+        before_reservation = Barrier(2, timeout=15)
+        reserve = work_ledger.reserve_command
+
+        def concurrent_reservation(*args):
+            before_reservation.wait()
+            return reserve(*args)
+
+        with patch.object(work_ledger, "reserve_command", side_effect=concurrent_reservation):
+            left, right = await asyncio.gather(self.post(worker, BASE, payload), self.post(token, BASE, payload))
         self.assertEqual([left.status_code,right.status_code],[200,200])
         self.assertEqual(left.json(),right.json())
         response = await self.post(worker,BASE,{**payload,"amount_cents":6100})

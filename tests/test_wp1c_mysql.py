@@ -1,0 +1,658 @@
+"""WP1c acceptance against the owned synthetic MySQL instance."""
+
+import asyncio
+from base64 import b32decode
+from datetime import datetime, timedelta
+from hashlib import sha256
+import json
+from queue import SimpleQueue
+from threading import Barrier, Event
+from time import monotonic, sleep
+import unittest
+from unittest.mock import patch
+from uuid import uuid4
+
+import httpx
+import pymysql
+
+from app import work_db, work_ledger, work_seed
+from app.work_auth import Actor
+from app.work_db import DatabaseUnavailable, synthetic_test_transaction
+from app.work_migrations import MigrationError, load_migrations
+from test_work_ledger import BASE, DAY, OTHER, STORE
+from test_wp1a_mysql import AssignmentFixture, REASON, access_path
+from test_wp1b_mfa_p1_mysql import reject_mysql_write
+
+
+def records(store):
+    return f"/api/work/stores/{store}/records"
+
+
+class EmploymentTransferTests(AssignmentFixture):
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.employee = self.subject()
+        self.owner = await self.signed("demo-owner")
+        self.enrollment_issuer = self.owner
+        self.source_id = self.employee["id"]
+        self.membership_ids = {row["id"] for row in self.members()}
+        self.addCleanup(self.remove_generated_memberships)
+
+    def members(self):
+        return self.read("SELECT * FROM store_memberships WHERE user_id=%s ORDER BY id", (self.employee["user_id"],))
+
+    def segments(self):
+        return self.read("""SELECT * FROM employment_assignments WHERE employee_id=%s ORDER BY assignment_id""",
+                         (self.employee["employee_id"],))
+
+    def open_segment(self):
+        return next(row for row in self.segments() if row["effective_to"] is None)
+
+    def remove_generated_memberships(self):
+        with synthetic_test_transaction(self.operator) as db:
+            db.execute("DELETE FROM record_audit_logs")
+            db.execute("DELETE FROM service_records")
+            db.execute("DELETE FROM employment_assignments WHERE employee_id=%s", (self.employee["employee_id"],))
+            for row in self.members():
+                if row["id"] not in self.membership_ids:
+                    db.execute("DELETE FROM store_memberships WHERE id=%s", (row["id"],))
+
+    async def confirm(self):
+        response = await self.post(self.owner, access_path(STORE, self.source_id) + "/primary", REASON)
+        self.assertEqual(response.status_code, 200, response.text)
+        return self.open_segment()
+
+    def request(self, target=OTHER, **overrides):
+        return {"request_key": uuid4().hex, "target_store_id": target,
+                "expected_assignment_id": str(self.open_segment()["assignment_id"]), **REASON, **overrides}
+
+    def add_target(self, *, active=False):
+        with synthetic_test_transaction(self.operator) as db:
+            db.execute("INSERT INTO store_memberships(user_id,store_id,active) VALUES (%s,%s,%s)",
+                       (self.employee["user_id"], OTHER, active))
+            return db.lastrowid
+
+    async def transfer(self, source=STORE, source_id=None, *, client=None, payload=None, status=200):
+        path = access_path(source, self.source_id if source_id is None else source_id) + "/transfer"
+        response = await self.post(client or self.owner, path, self.request() if payload is None else payload)
+        self.assertEqual(response.status_code, status, response.text)
+        return response
+
+    def state(self):
+        return (self.members(), self.segments(), self.read("SELECT * FROM staff_sessions ORDER BY token_hash"),
+                self.read("SELECT * FROM mfa_challenges ORDER BY token_hash"),
+                self.read("SELECT * FROM mfa_enrollment_authorizations ORDER BY id"),
+                self.read("SELECT * FROM record_audit_logs ORDER BY id"),
+                self.read("SELECT * FROM record_requests ORDER BY actor_id,request_key"),
+                self.read("SELECT * FROM service_records ORDER BY id"))
+
+    def assert_saved_transfer(self, payload, result):
+        left, right = self.segments()
+        expected = {"mode": "WORK_LEDGER", "success": True, "employee_id": self.employee["employee_id"],
+                    "source_store_id": STORE, "target_store_id": OTHER,
+                    "old_assignment_id": str(left["assignment_id"]), "new_assignment_id": str(right["assignment_id"]),
+                    "effective_at": right["effective_from"].isoformat() + "+00:00",
+                    "request_key": payload["request_key"], "request_id": result["request_id"]}
+        self.assertRegex(result["request_id"], r"^[a-f0-9]{32}$")
+        self.assertEqual(result, expected)
+        self.assertEqual(left["effective_to"], right["effective_from"])
+        self.assertIsNone(right["effective_to"])
+        self.assertEqual([(row["store_id"], row["active"]) for row in self.members()], [(STORE, 0), (OTHER, 1)])
+        receipts = self.read("SELECT request_hash,receipt FROM record_requests WHERE request_key=%s",
+                             (payload["request_key"],))
+        # This is the canonical payload used before receipt replay was supported.
+        previous_content = ["employment_transfer", STORE, self.source_id, {
+            "expected_assignment_id": int(payload["expected_assignment_id"]),
+            "target_store_id": OTHER, "reason": payload["reason"]}]
+        self.assertEqual(len(receipts), 1)
+        self.assertEqual(receipts[0]["request_hash"], sha256(json.dumps(previous_content, sort_keys=True).encode()).digest())
+        self.assertEqual(json.loads(receipts[0]["receipt"]), expected)
+        events = self.read("""SELECT operation,new_values FROM record_audit_logs
+            WHERE operation IN ('employment_transfer','session_revoke_all') ORDER BY id""")
+        self.assertEqual([row["operation"] for row in events], ["employment_transfer", "session_revoke_all"])
+        self.assertEqual([json.loads(row["new_values"])["request_id"] for row in events], [result["request_id"]] * 2)
+
+    async def login_manager_at_other_store(self):
+        username = "synthetic-manager-b"
+        with synthetic_test_transaction(self.operator) as db:
+            db.execute("""INSERT INTO users(username,role,password_salt,password_hash)
+                SELECT %s,'manager',password_salt,password_hash FROM users WHERE username='demo-manager'""", (username,))
+            user = db.lastrowid
+            db.execute("INSERT INTO store_memberships(user_id,store_id) VALUES (%s,%s)", (user, OTHER))
+            member = db.lastrowid
+        self.addCleanup(self.remove_manager, user)
+        grant = await self.post(self.owner, access_path(OTHER, member) + "/mfa-enrollment", {})
+        self.assertEqual(grant.status_code, 200, grant.text)
+        client = self.client()
+        login = await self.password_login(client, username, self.passwords["demo-manager"],
+                                          enrollment_code=grant.json()["enrollment_code"])
+        self.assertEqual(login.status_code, 200, login.text)
+        code = self.next_code(b32decode(login.json()["setup_key"]))
+        self.assertEqual((await self.post(client, "/api/auth/mfa/verify", {"code": code})).status_code, 200)
+        self.assertEqual((await self.post(client, "/api/auth/mfa/confirm", {"saved": True})).status_code, 200)
+        return client
+
+    def remove_manager(self, user):
+        with synthetic_test_transaction(self.operator) as db:
+            db.execute("DELETE FROM mfa_audit_logs WHERE actor_id=%s OR target_id=%s", (user, user))
+            for table, key in (("staff_sessions", "user_id"), ("mfa_challenges", "user_id"),
+                               ("mfa_enrollment_authorizations", "target_user_id"),
+                               ("mfa_recovery_codes", "user_id"), ("mfa_credentials", "user_id"),
+                               ("mfa_attempt_state", "user_id"), ("store_memberships", "user_id"),
+                               ("users", "id")):
+                db.execute(f"DELETE FROM {table} WHERE {key}=%s", (user,))
+
+    async def test_round_trip_preserves_facts_and_separates_history_from_current_assignment(self):
+        legacy = self.legacy_record(status="pending_review")["id"]
+        first = await self.confirm()
+        manager_a = await self.signed("demo-manager")
+        manager_b = await self.login_manager_at_other_store()
+        employee = await self.signed()
+        self.assertEqual((await employee.get(f"{BASE}/{legacy}")).status_code, 200)
+        create_first = self.row()
+        draft = (await self.post(employee, BASE, create_first)).json()["record"]
+        self.assertEqual((await self.submit(employee, draft)).status_code, 200)
+        originals = self.read("SELECT * FROM service_records ORDER BY id")
+        self.assertEqual({row["assignment_id"] for row in originals}, {None, first["assignment_id"]})
+        audits_before = self.read("SELECT * FROM record_audit_logs ORDER BY id")
+        result = await self.transfer()
+        second = self.open_segment()
+        for url in ("/api/auth/session", f"{BASE}/{legacy}", "/api/stores"):
+            self.assertEqual((await employee.get(url)).status_code, 401)
+        self.assertEqual((await self.post(employee, BASE, self.row())).status_code, 401)
+        moved = await self.signed()
+        self.assertEqual([row["id"] for row in (await moved.get("/api/stores")).json()["stores"]], [OTHER])
+        self.assertEqual((await moved.get(f"{BASE}/{legacy}")).status_code, 404)
+        self.assertEqual((await manager_a.get(f"{BASE}/{legacy}")).status_code, 200)
+        self.assertEqual((await manager_b.get(f"{BASE}/{legacy}")).status_code, 404)
+        created = await self.post(moved, records(OTHER), self.row())
+        self.assertEqual(created.status_code, 200, created.text)
+        b_record = created.json()["record"]
+        self.assertEqual((await self.post(moved, records(OTHER) + f"/{b_record['id']}/submit",
+                                        {"request_key": uuid4().hex, "revision": b_record["revision"]})).status_code, 200)
+        self.assertEqual((await manager_b.get(records(OTHER) + "/" + b_record["id"])).status_code, 200)
+        self.assertEqual((await manager_a.get(records(OTHER) + "/" + b_record["id"])).status_code, 404)
+        await self.transfer(OTHER, second["membership_id"], payload=self.request(STORE))
+        self.assertEqual((await moved.get("/api/auth/session")).status_code, 401)
+        returned = await self.signed()
+        contents = await returned.get(BASE, params={"day": DAY})
+        self.assertEqual(contents.json()["records"], [])
+        for identifier in (legacy, draft["id"]):
+            self.assertEqual((await returned.get(f"{BASE}/{identifier}")).status_code, 404)
+            self.assertEqual((await manager_a.get(f"{BASE}/{identifier}")).status_code, 200)
+        self.assertEqual((await self.post(returned, BASE, create_first)).status_code, 404)
+        a, b, a_return = self.segments()
+        self.assertEqual((a["membership_id"], a_return["membership_id"]), (self.source_id, self.source_id))
+        self.assertEqual(len({a["assignment_id"], b["assignment_id"], a_return["assignment_id"]}), 3)
+        self.assertEqual(a["effective_to"], b["effective_from"])
+        self.assertEqual(b["effective_to"], a_return["effective_from"])
+        self.assertEqual(b["confirmed_at"], b["effective_from"])
+        self.assertEqual(b["start_basis"], "SYSTEM_CONFIRMED")
+        self.assertIsNone(a_return["effective_to"])
+        self.assertIsNone(a["effective_from"])
+        self.assertEqual(a["start_basis"], "LEGACY_UNKNOWN")
+        self.assertEqual([row["active"] for row in self.members()], [1, 0])
+        self.assertFalse((await returned.get("/api/work/my-history-summary")).json()["summaries"])
+        self.assertEqual((await manager_a.get("/api/work/my-history-summary")).status_code, 403)
+        by_id = {row["id"]: row for row in self.read("SELECT * FROM service_records")}
+        self.assertEqual([by_id[row["id"]] for row in originals], originals)
+        self.assertEqual(by_id[b_record["id"]]["assignment_id"], b["assignment_id"])
+        self.assertEqual(self.read("SELECT * FROM record_audit_logs ORDER BY id")[:len(audits_before)], audits_before)
+        directory = (await self.owner.get(f"/api/work/stores/{STORE}/memberships")).json()["memberships"]
+        entry = [row for row in directory if row["id"] == self.source_id]
+        self.assertEqual(len(entry), 1)
+        self.assertEqual(entry[0]["current_assignment_id"], str(a_return["assignment_id"]))
+        history = (await self.owner.get(access_path(STORE, self.source_id) + "/employment-history")).json()
+        self.assertEqual([row["store_id"] for row in history["assignments"]], [STORE, OTHER, STORE])
+        self.assertEqual([event["operation"] for event in history["events"]],
+                         ["employment_transfer", "session_revoke_all", "employment_transfer", "session_revoke_all"])
+        self.assertEqual(history["events"][0]["new_values"]["request_id"], result.headers["x-request-id"])
+        for store, identifier in ((STORE, legacy), (OTHER, b_record["id"])):
+            self.assertEqual((await self.owner.get(records(store) + "/" + identifier, params={"history": True})).status_code, 200)
+
+    async def test_target_existing_active_membership_is_reused(self):
+        await self.confirm()
+        target = self.add_target(active=True)
+        await self.transfer()
+        self.assertEqual(self.open_segment()["membership_id"], target)
+        self.assertEqual(len(self.members()), 2)
+
+    async def test_each_role_and_store_scope_is_checked_before_mutation(self):
+        await self.confirm()
+        employee = await self.signed()
+        manager = await self.signed("demo-manager")
+        payload = self.request()
+        baseline = self.state()
+        for client, status in ((employee, 403), (manager, 403), (self.client(), 401)):
+            await self.transfer(client=client, payload=payload, status=status)
+        await self.transfer(source_id=987654321, payload=payload, status=404)
+        await self.transfer(payload={**payload, "employee_id": "jc-02"}, status=422)
+        await self.transfer(payload={**payload, "effective_at": "2026-01-01T00:00:00Z"}, status=422)
+        path = access_path(STORE, self.source_id) + "/transfer"
+        rejected_origin = await self.owner.post(path, json=payload, headers={"Origin": "https://example.invalid"})
+        self.assertEqual(rejected_origin.status_code, 403)
+        self.assertEqual((await employee.get(access_path(STORE, self.source_id) + "/employment-history")).status_code, 403)
+        self.assertEqual(self.state(), baseline)
+        for store in (STORE, OTHER):
+            with synthetic_test_transaction(self.operator) as db:
+                db.execute("""UPDATE store_memberships m JOIN users u ON u.id=m.user_id
+                    SET m.active=0 WHERE u.username='demo-owner' AND m.store_id=%s""", (store,))
+            stopped = self.state()
+            await self.transfer(payload=payload, status=404)
+            self.assertEqual(self.state(), stopped)
+            with synthetic_test_transaction(self.operator) as db:
+                db.execute("""UPDATE store_memberships m JOIN users u ON u.id=m.user_id
+                    SET m.active=1 WHERE u.username='demo-owner' AND m.store_id=%s""", (store,))
+        with synthetic_test_transaction(self.operator) as db:
+            db.execute("UPDATE users SET enabled=0 WHERE id=%s", (self.employee["user_id"],))
+        stopped = self.state()
+        await self.transfer(payload=payload, status=409)
+        self.assertEqual(self.state(), stopped)
+
+    async def test_ambiguous_memberships_fail_closed(self):
+        await self.confirm()
+        self.add_target()
+        self.add_target(active=True)
+        baseline = self.state()
+        response = await self.transfer(status=409)
+        self.assertEqual(response.json()["error"]["code"], "TARGET_MEMBERSHIP_AMBIGUOUS")
+        self.assertEqual(self.state(), baseline)
+
+    async def test_non_boolean_legacy_access_values_fail_closed(self):
+        await self.confirm()
+        target = self.add_target()
+        with synthetic_test_transaction(self.operator) as db:
+            db.execute("UPDATE store_memberships SET active=2 WHERE id=%s", (target,))
+        baseline = self.state()
+        await self.transfer(status=409)
+        self.assertEqual(self.state(), baseline)
+        with synthetic_test_transaction(self.operator) as db:
+            db.execute("UPDATE store_memberships SET active=0 WHERE id=%s", (target,))
+            db.execute("UPDATE users SET enabled=2 WHERE id=%s", (self.employee["user_id"],))
+        baseline = self.state()
+        await self.transfer(status=409)
+        self.assertEqual(self.state(), baseline)
+
+    async def test_same_key_replays_saved_receipt(self):
+        await self.confirm()
+        payload = self.request()
+        first = await self.transfer(payload=payload)
+        receipt = first.json()
+        self.assertEqual(receipt["request_id"], first.headers["x-request-id"])
+        self.assert_saved_transfer(payload, receipt)
+        accepted = self.state()
+        with patch.object(work_ledger, "lock_managed_membership", side_effect=AssertionError("Replay must skip employee checks")):
+            retry = await self.transfer(payload=payload)
+        self.assertEqual(retry.json(), receipt)
+        self.assertEqual(self.state(), accepted)
+
+    async def test_same_key_and_stale_assignment_leave_one_receipt(self):
+        await self.confirm()
+        employee = await self.signed()
+        payload = self.request()
+        transport = httpx.ASGITransport.handle_async_request
+        original = None
+
+        async def discard_response(adapter, request):
+            nonlocal original
+            response = await transport(adapter, request)
+            self.assertEqual(response.status_code, 200)
+            original = json.loads(await response.aread())
+            self.assertEqual(original["request_id"], response.headers["x-request-id"])
+            await response.aclose()
+            raise httpx.ReadError("Synthetic response loss", request=request)
+
+        with patch.object(httpx.ASGITransport, "handle_async_request", discard_response):
+            with self.assertRaises(httpx.ReadError):
+                await self.transfer(payload=payload)
+        self.assert_saved_transfer(payload, original)
+        self.assertEqual((await employee.get("/api/auth/session")).status_code, 401)
+        accepted = self.state()
+        self.assertEqual((await self.transfer(payload=payload)).json(), original)
+        await self.transfer(payload={**payload, "reason": "Synthetic different request"}, status=409)
+        stale = await self.transfer(payload={**payload, "request_key": uuid4().hex}, status=409)
+        self.assertEqual(stale.json()["error"]["code"], "CURRENT_ASSIGNMENT_CHANGED")
+        second = self.open_segment()
+        await self.transfer(OTHER, second["membership_id"],
+                            payload=self.request(STORE, request_key=payload["request_key"]), status=409)
+        self.assertEqual(self.state(), accepted)
+
+    async def test_replay_checks_current_authorization_for_both_stores(self):
+        await self.confirm()
+        payload = self.request()
+        original = (await self.transfer(payload=payload)).json()
+        self.assert_saved_transfer(payload, original)
+        for store in (STORE, OTHER):
+            with self.subTest(store=store):
+                def set_owner_access(active):
+                    with synthetic_test_transaction(self.operator) as db:
+                        db.execute("""UPDATE store_memberships m JOIN users u ON u.id=m.user_id
+                            SET m.active=%s WHERE u.username='demo-owner' AND m.store_id=%s""", (active, store))
+
+                set_owner_access(False)
+                try:
+                    before = self.state()
+                    rejected = await self.transfer(payload=payload, status=404)
+                    self.assertNotIn("effective_at", rejected.json())
+                    self.assertNotIn("new_assignment_id", rejected.json())
+                    self.assertEqual(self.state(), before)
+                finally:
+                    set_owner_access(True)
+        self.assertEqual((await self.transfer(payload=payload)).json(), original)
+
+    async def concurrent_owner_requests(self, first, second):
+        copy = self.client(cookies=dict(self.owner.cookies))
+        resolve = work_ledger.resolve
+        owner_id = self.read("SELECT id FROM users WHERE username='demo-owner'")[0]["id"]
+        connections = SimpleQueue()
+        barrier = Barrier(2, timeout=15)
+
+        def both_ready(cursor, request, **options):
+            cursor.execute("SELECT CONNECTION_ID() AS id, @@transaction_isolation AS isolation")
+            connection = cursor.fetchone()
+            self.assertEqual(connection["isolation"], "REPEATABLE-READ")
+            connections.put(connection["id"])
+            # Start both consistent snapshots before any receipt exists. The locking read
+            # must still see the winner's committed receipt after waiting at the Owner lock.
+            cursor.execute("SELECT receipt FROM record_requests WHERE actor_id=%s AND request_key=%s",
+                           (owner_id, first[1]["request_key"]))
+            self.assertIsNone(cursor.fetchone())
+            barrier.wait()
+            return resolve(cursor, request, **options)
+
+        with patch.object(work_ledger, "resolve", side_effect=both_ready):
+            responses = await asyncio.gather(self.post(self.owner, *first), self.post(copy, *second))
+        self.assertNotEqual(connections.get_nowait(), connections.get_nowait())
+        return responses
+
+    async def test_concurrent_same_key_returns_one_identical_success_receipt(self):
+        await self.confirm()
+        employee = await self.signed()
+        payload = self.request()
+        self.assertEqual([row["store_id"] for row in self.members()], [STORE])
+        path = access_path(STORE, self.source_id) + "/transfer"
+        first, retry = await self.concurrent_owner_requests((path, payload), (path, dict(payload)))
+        self.assertEqual((first.status_code, retry.status_code), (200, 200))
+        self.assertEqual(first.json(), retry.json())
+        self.assert_saved_transfer(payload, first.json())
+        self.assertEqual((await employee.get("/api/auth/session")).status_code, 401)
+
+    async def test_concurrent_transfers_have_one_winner_and_no_duplicate_membership(self):
+        await self.confirm()
+        employee = await self.signed()
+        third = self.read("SELECT id FROM stores WHERE id NOT IN (%s,%s)", (STORE, OTHER))[0]["id"]
+        path = access_path(STORE, self.source_id) + "/transfer"
+        responses = await self.concurrent_owner_requests((path, self.request()), (path, self.request(third)))
+        self.assertEqual(sorted(response.status_code for response in responses), [200, 409])
+        loser = next(response for response in responses if response.status_code == 409)
+        self.assertEqual(loser.json()["error"]["code"], "CURRENT_ASSIGNMENT_CHANGED")
+        self.assertEqual(len(self.members()), 2)
+        self.assertEqual(len(self.segments()), 2)
+        self.assertEqual(sum(row["effective_to"] is None for row in self.segments()), 1)
+        self.assertEqual((await employee.get("/api/auth/session")).status_code, 401)
+        self.assertEqual(len(self.read("SELECT id FROM record_audit_logs WHERE operation='employment_transfer'")), 1)
+
+    async def test_same_key_transfer_and_permission_change_do_not_deadlock(self):
+        await self.confirm()
+        body = self.request()
+        path = access_path(STORE, self.source_id)
+        results = await self.concurrent_owner_requests(
+            (path + "/transfer", body), (path, {**REASON, "active": False, "request_key": body["request_key"]}))
+        self.assertEqual(sorted(response.status_code for response in results), [200, 409])
+        self.assertEqual(len(self.read("SELECT receipt FROM record_requests WHERE request_key=%s",
+                                       (body["request_key"],))), 1)
+
+    async def test_request_key_wait_reads_committed_receipt_from_an_older_snapshot(self):
+        owner_id = self.read("SELECT id FROM users WHERE username='demo-owner'")[0]["id"]
+        actor = Actor(owner_id, "demo-owner", "owner", None)
+        key = uuid4().hex
+        content = ["synthetic_receipt_lock_test"]
+        original = {"success": True, "request_key": key}
+        reserved = Event()
+        reading = Event()
+        connections = SimpleQueue()
+
+        def observe_connection(cursor):
+            cursor.execute("SELECT CONNECTION_ID() AS id, @@transaction_isolation AS isolation")
+            return cursor.fetchone()
+
+        def save_from_first_connection():
+            with work_db.work_transaction(self.settings) as cursor:
+                writer = observe_connection(cursor)
+                self.assertIsNone(work_ledger.reserve_command(cursor, actor, key, content))
+                reserved.set()
+                self.assertTrue(reading.wait(4))
+                reader = connections.get_nowait()
+                self.assertNotEqual(writer["id"], reader["id"])
+                self.assertEqual({writer["isolation"], reader["isolation"]}, {"REPEATABLE-READ"})
+                deadline = monotonic() + 3
+                with self.db.sql() as admin:
+                    while True:
+                        admin.execute("""SELECT 1 FROM performance_schema.data_lock_waits w
+                            JOIN performance_schema.data_locks l ON l.ENGINE_LOCK_ID=w.REQUESTING_ENGINE_LOCK_ID
+                            JOIN performance_schema.threads t ON t.THREAD_ID=l.THREAD_ID
+                            WHERE t.PROCESSLIST_ID=%s AND l.OBJECT_SCHEMA=DATABASE()
+                              AND l.OBJECT_NAME='record_requests' LIMIT 1""", (reader["id"],))
+                        if admin.fetchone():
+                            break
+                        self.assertLess(monotonic(), deadline, "Second connection did not wait on the reserved key")
+                        sleep(0.02)
+                work_ledger.save_receipt(cursor, actor, key, original)
+
+        def read_from_second_connection():
+            self.assertTrue(reserved.wait(4))
+            with work_db.work_transaction(self.settings) as cursor:
+                connections.put(observe_connection(cursor))
+                cursor.execute("SELECT receipt FROM record_requests WHERE actor_id=%s AND request_key=%s",
+                               (actor.id, key))
+                self.assertIsNone(cursor.fetchone())
+                reading.set()
+                return json.loads(work_ledger.reserve_command(cursor, actor, key, content))
+
+        _, replay = await asyncio.gather(asyncio.to_thread(save_from_first_connection),
+                                         asyncio.to_thread(read_from_second_connection))
+        self.assertEqual(replay, original)
+        self.assertEqual(len(self.read("SELECT receipt FROM record_requests WHERE request_key=%s", (key,))), 1)
+
+    async def test_evidenced_segment_is_preserved_and_boundary_has_no_gap(self):
+        self.insert_fixture_segment(self.source_id, -1800, basis="EVIDENCED", evidence="synthetic-approved-source")
+        old = self.open_segment()
+        result = await self.transfer()
+        left, right = self.segments()
+        instant = datetime.fromisoformat(result.json()["effective_at"]).replace(tzinfo=None)
+        self.assertEqual((left["effective_from"], left["start_evidence_ref"]),
+                         (old["effective_from"], old["start_evidence_ref"]))
+        self.assertEqual((left["effective_to"], right["effective_from"], right["confirmed_at"]),
+                         (instant, instant, instant))
+        for offset, expected in ((-1, STORE), (0, OTHER), (1, OTHER)):
+            stamp = instant + timedelta(microseconds=offset)
+            rows = self.read("""SELECT store_id FROM employment_assignments WHERE employee_id=%s
+                AND effective_from<=%s AND (effective_to IS NULL OR effective_to>%s)""",
+                (self.employee["employee_id"], stamp, stamp))
+            self.assertEqual(rows, [{"store_id": expected}])
+
+    async def test_overlap_and_nonpositive_intervals_are_rejected(self):
+        candidate = self.add_target()
+        for end in (-3600, -7200):
+            with self.assertRaises(DatabaseUnavailable) as denied:
+                self.insert_fixture_segment(candidate, -3600, end)
+            self.assertEqual(denied.exception.__cause__.args[0], 3819)
+        self.insert_fixture_segment(self.source_id, -3600)
+        self.insert_fixture_segment(candidate, -1800, -100)
+        baseline = self.state()
+        response = await self.transfer(status=409)
+        self.assertEqual(response.json()["error"]["code"], "ASSIGNMENT_TIME_CONFLICT")
+        self.assertEqual(self.state(), baseline)
+
+    async def test_new_employee_record_requires_current_assignment(self):
+        employee = await self.signed()
+        response = await self.post(employee, BASE, self.row())
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.json()["error"]["code"], "PRIMARY_STORE_CONFIRMATION_REQUIRED")
+        self.assertFalse(self.read("SELECT * FROM service_records"))
+
+    async def assert_fault_rolls_back(self, operation, table, *, condition="TRUE", membership=False):
+        await self.confirm()
+        if membership:
+            self.add_target()
+        employee = await self.signed()
+        payload = self.request()
+        before = self.state()
+        with reject_mysql_write(self.db, operation, table, condition):
+            await self.transfer(payload=payload, status=503)
+        self.assertEqual(self.state(), before)
+        self.assertEqual((await employee.get("/api/auth/session")).status_code, 200)
+        await self.transfer(payload=payload)
+        self.assertEqual((await employee.get("/api/auth/session")).status_code, 401)
+
+    async def test_close_assignment_failure_rolls_back(self):
+        await self.assert_fault_rolls_back("UPDATE", "employment_assignments")
+
+    async def test_insert_assignment_failure_rolls_back(self):
+        await self.assert_fault_rolls_back("INSERT", "employment_assignments")
+
+    async def test_insert_membership_failure_rolls_back(self):
+        await self.assert_fault_rolls_back("INSERT", "store_memberships")
+
+    async def test_update_membership_failure_rolls_back(self):
+        await self.assert_fault_rolls_back("UPDATE", "store_memberships", condition="NEW.active=1", membership=True)
+
+    async def test_session_revocation_failure_rolls_back(self):
+        await self.assert_fault_rolls_back("DELETE", "staff_sessions")
+
+    async def test_transfer_audit_failure_rolls_back(self):
+        await self.assert_fault_rolls_back("INSERT", "record_audit_logs", condition="NEW.operation='employment_transfer'")
+
+    async def test_revocation_audit_failure_rolls_back(self):
+        await self.assert_fault_rolls_back("INSERT", "record_audit_logs", condition="NEW.operation='session_revoke_all'")
+
+    async def test_receipt_write_failure_rolls_back(self):
+        await self.assert_fault_rolls_back("UPDATE", "record_requests", condition="NEW.receipt IS NOT NULL")
+
+    async def test_runtime_grants_allow_only_the_approved_assignment_writes(self):
+        segment = await self.confirm()
+        with synthetic_test_transaction(self.settings) as db:
+            db.execute("SHOW GRANTS")
+            grants = " ".join(next(iter(row.values())) for row in db.fetchall())
+            self.assertIn("UPDATE (`effective_to`)", grants)
+            db.execute("UPDATE employment_assignments SET effective_to=UTC_TIMESTAMP(6) WHERE assignment_id=%s",
+                       (segment["assignment_id"],))
+            self.assertEqual(db.rowcount, 1)
+        for column in ("employee_id", "store_id", "membership_id", "effective_from",
+                       "confirmed_at", "approved_by", "start_basis", "start_evidence_ref"):
+            with self.subTest(column=column), self.assertRaises(DatabaseUnavailable) as denied:
+                with synthetic_test_transaction(self.settings) as db:
+                    db.execute(f"UPDATE employment_assignments SET {column}={column} WHERE 1=0")
+            self.assertIn(denied.exception.__cause__.args[0], (1142, 1143))
+        for statement in ("DELETE FROM employment_assignments WHERE 1=0",
+                          "ALTER TABLE employment_assignments ADD COLUMN synthetic_forbidden INT"):
+            with self.subTest(statement=statement), self.assertRaises(DatabaseUnavailable) as denied:
+                with synthetic_test_transaction(self.settings) as db:
+                    db.execute(statement)
+            self.assertEqual(denied.exception.__cause__.args[0], 1142)
+
+
+class EmploymentTransferMigrationTests(unittest.TestCase):
+    def setUp(self):
+        self.operator = work_db.WorkSettings.from_test_environ(migration=True)
+        self.v3 = self.db.catalog_through(self._testMethodName, 3)
+
+    def rows(self, sql):
+        with self.db.sql() as cursor:
+            cursor.execute(sql)
+            return cursor.fetchall()
+
+    def test_empty_database_and_repeat_apply_use_the_frozen_checksums(self):
+        self.db.reset(migrate=False)
+        applied = work_db.migrate(self.operator)
+        self.assertEqual((applied.version, applied.mode, applied.pending), (4, "open", ()))
+        self.assertEqual([row["checksum"] for row in applied.applied[:3]], [
+            "6991f67698ec4be46754a58b183916d137eb7ff7b23a89f6c23e061602f99df3",
+            "5101c6beccd22b7a84add101a8649cae2a252bc263e5369df5366e1c35c1338b",
+            "ba4d4fa66c312f67c7989f05596770162b4843639a734c9474d591597bb33c6e",
+        ])
+        self.assertEqual(work_db.migrate(self.operator).applied, applied.applied)
+
+    def test_upgrade_preserves_existing_assignments_legacy_records_and_audits(self):
+        self.db.reset(directory=self.v3)
+        with patch("app.work_db.load_migrations", return_value=load_migrations(self.v3)):
+            work_seed.seed(self.operator, self.db.account_passwords)
+        with self.db.sql() as cursor:
+            cursor.execute("""INSERT INTO employment_assignments
+                (membership_id,employee_id,user_id,store_id,confirmed_at,effective_from,start_basis,approved_by)
+                SELECT m.id,u.employee_id,u.id,m.store_id,UTC_TIMESTAMP(6),NULL,'LEGACY_UNKNOWN',o.id
+                FROM store_memberships m JOIN users u ON u.id=m.user_id
+                JOIN users o ON o.username='demo-owner' WHERE u.username='demo-jc-01'""")
+            cursor.execute("""INSERT INTO service_records
+                (id,store_id,membership_id,employee_id,business_date,service_id,service_name,
+                 original_price_cents,amount_cents,status,created_by,updated_by,submitted_at)
+                SELECT %s,store_id,membership_id,employee_id,%s,'care-60','Synthetic service',
+                       6000,5900,'pending_review',user_id,user_id,UTC_TIMESTAMP(6) FROM employment_assignments""",
+                (uuid4().hex, DAY))
+            cursor.execute("""INSERT INTO record_audit_logs
+                (record_id,actor_id,role,store_id,operation,new_values,reason)
+                SELECT id,created_by,'employee',store_id,'submit',JSON_OBJECT('status',status),'Synthetic audit'
+                FROM service_records""")
+        original_assignment = self.rows("SELECT * FROM employment_assignments")[0]
+        original_record = self.rows("SELECT * FROM service_records")[0]
+        original_audit = self.rows("SELECT * FROM record_audit_logs")
+        previous = work_db.migration_status(self.operator)
+        self.assertEqual((previous.version, [item.name for item in previous.pending]), (3, ["004_employment_transfer"]))
+        with self.assertRaisesRegex(MigrationError, "Enter maintenance"):
+            work_db.migrate(self.operator)
+        work_db.migration_maintenance(self.operator)
+        final = work_db.migrate(self.operator)
+        self.assertEqual((final.version, final.mode, final.applied[:3]), (4, "open", previous.applied))
+        migrated_assignment = self.rows("SELECT * FROM employment_assignments")[0]
+        self.assertGreater(migrated_assignment.pop("assignment_id"), 0)
+        self.assertEqual(migrated_assignment, original_assignment)
+        migrated_record = self.rows("SELECT * FROM service_records")[0]
+        self.assertIsNone(migrated_record.pop("assignment_id"))
+        self.assertEqual(migrated_record, original_record)
+        self.assertEqual(self.rows("SELECT * FROM record_audit_logs"), original_audit)
+        self.assertEqual(work_db.migrate(self.operator).applied, final.applied)
+
+    def test_database_disconnect_between_ddl_steps_keeps_maintenance_until_verified_resume(self):
+        self.db.reset(directory=self.v3)
+        work_db.migration_maintenance(self.operator)
+        original = pymysql.cursors.DictCursor.execute
+
+        def disconnect(cursor, statement, values=None):
+            if statement.startswith("ALTER TABLE service_records"):
+                with self.db.sql() as admin:
+                    admin.execute("KILL CONNECTION %s", (cursor.connection.thread_id(),))
+            return original(cursor, statement, values)
+
+        with patch.object(pymysql.cursors.DictCursor, "execute", disconnect):
+            with self.assertRaisesRegex(MigrationError, "004_employment_transfer"):
+                work_db.migrate(self.operator)
+        state = work_db.migration_status(self.operator)
+        self.assertEqual((state.version, state.mode, state.interrupted.name), (3, "maintenance", "004_employment_transfer"))
+        self.assertTrue(self.rows("SHOW COLUMNS FROM employment_assignments LIKE 'assignment_id'"))
+        self.assertFalse(self.rows("SHOW COLUMNS FROM service_records LIKE 'assignment_id'"))
+        with self.assertRaises(DatabaseUnavailable):
+            with synthetic_test_transaction(self.operator):
+                self.fail("A partial transfer migration allowed business access")
+        resumed = work_db.migrate(self.operator)
+        self.assertEqual((resumed.version, resumed.mode, resumed.pending), (4, "open", ()))
+
+    def test_unexpected_schema_blocks_upgrade_without_opening_the_gate(self):
+        self.db.reset(directory=self.v3)
+        work_db.migration_maintenance(self.operator)
+        with self.db.sql() as cursor:
+            cursor.execute("ALTER TABLE service_records ADD COLUMN synthetic_drift INT")
+        with self.assertRaisesRegex(MigrationError, "schema contract mismatch"):
+            work_db.migrate(self.operator)
+        state = work_db.migration_status(self.operator)
+        self.assertEqual((state.version, state.mode), (3, "maintenance"))
+        self.assertFalse(self.rows("SHOW COLUMNS FROM employment_assignments LIKE 'assignment_id'"))
+
+    def test_applied_checksum_mismatch_is_rejected(self):
+        self.db.reset()
+        altered = self.db.catalog_through(self._testMethodName + "_checksum", 4)
+        sql = altered / "004_employment_transfer.sql"
+        with sql.open("ab") as raw:
+            raw.write(b"\n")
+        with self.assertRaisesRegex(MigrationError, "identity or checksum mismatch"):
+            work_db.migration_status(self.operator, directory=altered)
+        self.assertEqual(work_db.migration_status(self.operator).version, 4)

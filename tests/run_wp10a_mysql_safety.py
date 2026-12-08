@@ -235,9 +235,13 @@ class PrivateMySQL:
             "record_audit_logs": "INSERT", "record_requests": "INSERT, UPDATE",
             "service_records": "INSERT, UPDATE", "store_memberships": "UPDATE",
         }
-        tables = {table for migration in load_migrations(directory) for table in migration.tables}
+        migrations = load_migrations(directory)
+        tables = {table for migration in migrations for table in migration.tables}
         if "employment_assignments" in tables:
             grants_by_table["employment_assignments"] = "INSERT"
+        if migrations[-1].name == "004_employment_transfer":
+            grants_by_table["employment_assignments"] = "INSERT, UPDATE (effective_to)"
+            grants_by_table["store_memberships"] = "UPDATE, INSERT (user_id, store_id, active)"
         if "mfa_credentials" in tables:
             grants_by_table.update(
                 mfa_credentials="INSERT, UPDATE (generation, secret_box, key_id, enrolled_at, last_step, revoked_at)",
@@ -608,6 +612,7 @@ class MfaMigrationTests(unittest.TestCase):
         from secrets import token_urlsafe
 
         v2 = self.db.catalog_through("mfa_upgrade_002", 2)
+        v3 = self.db.catalog_through("mfa_upgrade_003", 3)
         self.db.reset(directory=v2)
         operator = work_db.WorkSettings.from_test_environ(migration=True)
         identities = {name: token_urlsafe(32) for name in ("demo-owner", "demo-jc-01")}
@@ -618,11 +623,11 @@ class MfaMigrationTests(unittest.TestCase):
                     cursor.execute("""INSERT INTO staff_sessions(token_hash,user_id,expires_at)
                         SELECT %s,id,%s FROM users WHERE username=%s""", (token_hash(cookie), int(time.time())+600, user))
 
-        previous = work_db.migration_status(operator)
+        previous = work_db.migration_status(operator, directory=v3)
         self.assertEqual((previous.version, [item.name for item in previous.pending]), (2, ["003_admin_mfa"]))
         with self.assertRaisesRegex(MigrationError, "Enter maintenance"):
-            work_db.migrate(operator)
-        work_db.migration_maintenance(operator)
+            work_db.migrate(operator, directory=v3)
+        work_db.migration_maintenance(operator, directory=v3)
         apply = work_migrations._apply_ddl
 
         class InterruptBeforeThirdTable:
@@ -642,17 +647,17 @@ class MfaMigrationTests(unittest.TestCase):
 
         with patch("app.work_migrations._apply_ddl", side_effect=interrupt):
             with self.assertRaisesRegex(MigrationError, "003_admin_mfa"):
-                work_db.migrate(operator)
-        interrupted = work_db.migration_status(operator)
+                work_db.migrate(operator, directory=v3)
+        interrupted = work_db.migration_status(operator, directory=v3)
         self.assertEqual((interrupted.version, interrupted.mode, interrupted.interrupted.name),
                          (2, "maintenance", "003_admin_mfa"))
         with self.assertRaises(work_db.DatabaseUnavailable):
             with work_db.work_transaction(operator):
                 self.fail("A partial MFA migration allowed business access.")
-        final = work_db.migrate(operator)
+        final = work_db.migrate(operator, directory=v3)
         self.assertEqual((final.version, final.mode, final.pending), (3, "open", ()))
         self.assertEqual(final.applied[:2], previous.applied)
-        self.assertEqual(work_db.migrate(operator).applied, final.applied)
+        self.assertEqual(work_db.migrate(operator, directory=v3).applied, final.applied)
         with self.db.sql() as cursor:
             cursor.execute("SELECT mfa_generation FROM staff_sessions")
             self.assertEqual(cursor.fetchall(), [{"mfa_generation": None}, {"mfa_generation": None}])
@@ -665,11 +670,12 @@ class MfaMigrationTests(unittest.TestCase):
                                              cookies={COOKIE: identities[user]}) as client:
                     self.assertEqual((await client.get("/api/auth/session")).status_code, expected)
 
-        asyncio.run(check_sessions())
+        with patch("app.work_db.load_migrations", return_value=load_migrations(v3)):
+            asyncio.run(check_sessions())
 
 
 def run_suite(db, name, suite):
-    if name in ("MFA_P1_01_LIMIT_MYSQL", "MFA_P1_02_AUTHORIZATION_MYSQL"):
+    if name in ("MFA_P1_01_LIMIT_MYSQL", "MFA_P1_02_AUTHORIZATION_MYSQL", "WP1C_MYSQL", "WP1C_MIGRATION"):
         for test in suite:
             test.db = db
     stream = io.StringIO()
@@ -680,7 +686,8 @@ def run_suite(db, name, suite):
     return result.wasSuccessful() and not result.skipped
 
 
-def run(db):
+def run(db, *, full_browser=True):
+    from test_work_ledger import seed_confirmed_assignments
     from test_wp1a_p1_mysql import AssignmentEvidenceTests, PrimaryResolutionTests
     from test_wp1b_mysql import AccountConcurrencyTests, AccountLifecycleTests, SessionRevocationTests
     from test_wp1b_mfa_mysql import (
@@ -689,8 +696,11 @@ def run(db):
     from test_wp1b_mfa_p1_mysql import (
         MfaAccountLimitTests, MfaBindingAuthorizationTests, MfaRecoveryReservationTests,
     )
+    from test_wp1c_mysql import EmploymentTransferMigrationTests, EmploymentTransferTests
 
     db.reset(seed=True)
+    with work_db.synthetic_test_transaction(work_db.WorkSettings.from_test_environ(migration=True)) as cursor:
+        seed_confirmed_assignments(cursor)
     precheck = db.browser_precheck()
     precheck_ok = precheck.returncode == 0 and "INSTANCE_SAFETY_PRECHECK=PASS" in precheck.stdout
     if precheck_ok:
@@ -698,12 +708,15 @@ def run(db):
     else:
         print(db.redact(precheck.stderr or precheck.stdout), end="", flush=True)
         print("INSTANCE_SAFETY_PRECHECK=FAIL", flush=True)
-    browser_ok = db.browser_full() if precheck_ok else False
+    browser_ok = precheck_ok and (db.browser_full() if full_browser else True)
+    if not full_browser:
+        print("FULL_BROWSER_SMOKE=NOT_REQUESTED", flush=True)
+    loader = unittest.TestLoader()
+    transfer_ok = run_suite(db, "WP1C_MYSQL", loader.loadTestsFromTestCase(EmploymentTransferTests))
     existing = unittest.TestLoader().discover(str(PROJECT / "tests"), pattern="test_work_ledger.py")
     regressions_ok = run_suite(db, "EXISTING_MYSQL", existing)
     primary = unittest.TestLoader().discover(str(PROJECT / "tests"), pattern="test_wp1a_mysql.py")
     primary_ok = run_suite(db, "WP1A_MYSQL", primary)
-    loader = unittest.TestLoader()
     resolution_ok = run_suite(db, "WP1A_P1_01_MYSQL", loader.loadTestsFromTestCase(PrimaryResolutionTests))
     evidence_ok = run_suite(db, "WP1A_P1_02_MYSQL", loader.loadTestsFromTestCase(AssignmentEvidenceTests))
     lifecycle_ok = run_suite(db, "WP1B_ACCOUNT_MYSQL", loader.loadTestsFromTestCase(AccountLifecycleTests))
@@ -729,8 +742,10 @@ def run(db):
     for test in mfa_upgrade:
         test.db = db
     mfa_upgrade_ok = run_suite(db, "MFA_MIGRATION", mfa_upgrade)
+    transfer_upgrade_ok = run_suite(db, "WP1C_MIGRATION", loader.loadTestsFromTestCase(EmploymentTransferMigrationTests))
     return all((regressions_ok, precheck_ok, browser_ok, primary_ok, resolution_ok, evidence_ok,
-                lifecycle_ok, revocation_ok, concurrency_ok, safety_ok, upgrade_ok, *mfa_ok, mfa_upgrade_ok))
+                lifecycle_ok, revocation_ok, concurrency_ok, safety_ok, upgrade_ok, *mfa_ok, mfa_upgrade_ok,
+                transfer_ok, transfer_upgrade_ok))
 
 
 def main():
@@ -738,6 +753,8 @@ def main():
     parser.add_argument("--mysqld", required=True, type=Path)
     parser.add_argument("--openssl", required=True, type=Path)
     parser.add_argument("--node", default="node")
+    parser.add_argument("--browser-precheck-only", action="store_true",
+                        help="Run the database suites with the browser safety precheck only.")
     args = parser.parse_args()
     load_migrations()  # Check the pinned 001 files before starting an instance.
     parent = Path(tempfile.gettempdir()).resolve(strict=True)
@@ -750,7 +767,7 @@ def main():
             db.start()
             environment = {name: value for name, value in os.environ.items() if not name.startswith("BL1_")}
             with patch.dict(os.environ, {**environment, **db.environment()}, clear=True):
-                ok = run(db)
+                ok = run(db, full_browser=not args.browser_precheck_only)
         finally:
             db.close()
     finally:

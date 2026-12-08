@@ -26,6 +26,8 @@ def permission_change(active):
 
 
 class AccountFixture(WorkLedgerFixture):
+    confirmed_assignments = True
+
     def member(self, username="demo-jc-01", store=STORE):
         return self.read("""SELECT m.id,m.user_id FROM store_memberships m
             JOIN users u ON u.id=m.user_id WHERE u.username=%s AND m.store_id=%s""", (username, store))[0]
