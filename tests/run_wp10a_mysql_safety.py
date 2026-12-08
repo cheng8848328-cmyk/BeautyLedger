@@ -39,6 +39,16 @@ OPERATOR = "bl1_wp_test_operator"
 PREFIX = "beautyledger-wp10a-"
 WINDOW_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 FIXTURE_DDL_TIMEOUT = 30
+RECORD_INSERT_COLUMNS = (
+    "id", "store_id", "membership_id", "employee_id", "business_date", "service_id", "service_name",
+    "original_price_cents", "amount_cents", "second_employee_id", "discount_cents", "gift_reason",
+    "booking_reference", "note", "status", "created_by", "updated_by",
+)
+RECORD_UPDATE_COLUMNS = (
+    "business_date", "service_id", "service_name", "original_price_cents", "amount_cents",
+    "second_employee_id", "discount_cents", "gift_reason", "booking_reference", "note",
+    "revision", "updated_by", "updated_at", "status", "submitted_at",
+)
 
 
 def reserve_port():
@@ -204,6 +214,13 @@ class PrivateMySQL:
     def reset(self, *, migrate=True, seed=False, directory=MIGRATIONS):
         with self.admin.cursor() as cursor:
             self._verify_owner(cursor)
+            # Dropping the schema leaves grants on the account, including obsolete columns.
+            cursor.execute(f"REVOKE ALL PRIVILEGES, GRANT OPTION FROM '{RUNTIME}'@'localhost'")
+            cursor.execute(f"SHOW GRANTS FOR '{RUNTIME}'@'localhost'")
+            remaining = [next(iter(row.values())) for row in cursor.fetchall()]
+            cursor.execute("SELECT @@GLOBAL.mandatory_roles AS mandatory_roles")
+            if remaining != [f"GRANT USAGE ON *.* TO `{RUNTIME}`@`localhost`"] or cursor.fetchone()["mandatory_roles"]:
+                raise RuntimeError("The disposable runtime account still has a grant or inherited role.")
             cursor.execute(f"DROP DATABASE IF EXISTS {DATABASE}")
             cursor.execute(f"CREATE DATABASE {DATABASE} CHARACTER SET utf8mb4")
             cursor.execute(f"GRANT SELECT ON {DATABASE}.* TO '{RUNTIME}'@'localhost'")
@@ -230,18 +247,21 @@ class PrivateMySQL:
 
         with patch.object(pymysql, "connect", new=connect_for_fixture):
             work_db.migrate(operator, directory=directory)
+        migrations = load_migrations(directory)
+        tables = {table for migration in migrations for table in migration.tables}
+        transfer_schema = any(migration.name == "004_employment_transfer" for migration in migrations)
+        insert_columns = RECORD_INSERT_COLUMNS + (("assignment_id",) if transfer_schema else ())
         grants_by_table = {
             "staff_sessions": "INSERT, DELETE", "login_limits": "INSERT, UPDATE, DELETE",
             "record_audit_logs": "INSERT", "record_requests": "INSERT, UPDATE",
-            "service_records": "INSERT, UPDATE", "store_memberships": "UPDATE",
+            "service_records": f"INSERT ({', '.join(insert_columns)}), UPDATE ({', '.join(RECORD_UPDATE_COLUMNS)})",
+            "store_memberships": "UPDATE (active)",
         }
-        migrations = load_migrations(directory)
-        tables = {table for migration in migrations for table in migration.tables}
         if "employment_assignments" in tables:
             grants_by_table["employment_assignments"] = "INSERT"
-        if migrations[-1].name == "004_employment_transfer":
+        if transfer_schema:
             grants_by_table["employment_assignments"] = "INSERT, UPDATE (effective_to)"
-            grants_by_table["store_memberships"] = "UPDATE, INSERT (user_id, store_id, active)"
+            grants_by_table["store_memberships"] = "UPDATE (active), INSERT (user_id, store_id, active)"
         if "mfa_credentials" in tables:
             grants_by_table.update(
                 mfa_credentials="INSERT, UPDATE (generation, secret_box, key_id, enrolled_at, last_step, revoked_at)",

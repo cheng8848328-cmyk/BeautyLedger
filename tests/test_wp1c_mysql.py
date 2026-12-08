@@ -18,10 +18,22 @@ import pymysql
 from app import work_db, work_ledger, work_seed
 from app.work_auth import Actor
 from app.work_db import DatabaseUnavailable, synthetic_test_transaction
-from app.work_migrations import MigrationError, load_migrations
+from app.work_migrations import MIGRATIONS, MigrationError, load_migrations
 from test_work_ledger import BASE, DAY, OTHER, STORE
-from test_wp1a_mysql import AssignmentFixture, REASON, access_path
+from test_wp1a_mysql import AssignmentFixture, REASON, access_path, membership_change
 from test_wp1b_mfa_p1_mysql import reject_mysql_write
+
+
+DRAFT_INSERT_COLUMNS = (
+    "id", "store_id", "membership_id", "employee_id", "business_date", "service_id", "service_name",
+    "original_price_cents", "amount_cents", "second_employee_id", "discount_cents", "gift_reason",
+    "booking_reference", "note", "status", "created_by", "updated_by", "assignment_id",
+)
+DRAFT_UPDATE_COLUMNS = (
+    "business_date", "service_id", "service_name", "original_price_cents", "amount_cents",
+    "second_employee_id", "discount_cents", "gift_reason", "booking_reference", "note",
+    "revision", "updated_by", "updated_at", "status", "submitted_at",
+)
 
 
 def records(store):
@@ -529,6 +541,94 @@ class EmploymentTransferTests(AssignmentFixture):
     async def test_receipt_write_failure_rolls_back(self):
         await self.assert_fault_rolls_back("UPDATE", "record_requests", condition="NEW.receipt IS NOT NULL")
 
+    def assert_runtime_writes_denied(self, table, attempts):
+        def fingerprint():
+            rows = self.read(f"SELECT * FROM {table} ORDER BY id")
+            return sha256(json.dumps(rows, sort_keys=True, default=str).encode()).hexdigest()
+
+        before = fingerprint()
+        for label, statement, params in attempts:
+            with self.subTest(write=label):
+                with self.assertRaises(DatabaseUnavailable) as denied:
+                    with synthetic_test_transaction(self.settings) as cursor:
+                        cursor.execute(statement, params)
+                cause = denied.exception.__cause__
+                self.assertIsInstance(cause, pymysql.MySQLError)
+                code = cause.args[0]
+                self.assertIn(code, (1142, 1143))
+                after = fingerprint()
+                self.assertEqual(after, before)
+                print(f"RUNTIME_WRITE_DENIED table={table} case={label} mysql_error={code} "
+                      f"before_sha256={before} after_sha256={after}", flush=True)
+
+    async def test_membership_runtime_allows_transfer_and_denies_immutable_writes(self):
+        original = await self.confirm()
+        path = access_path(STORE, self.source_id)
+        for active in (False, True):
+            result = await self.post(self.owner, path, membership_change(active))
+            self.assertEqual(result.status_code, 200)
+            self.assertEqual(self.members()[0]["active"], int(active))
+        self.assertEqual(len(self.members()), 1)
+        await self.transfer()
+        outbound = self.open_segment()
+        self.assertEqual([(row["store_id"], row["active"]) for row in self.members()],
+                         [(STORE, 0), (OTHER, 1)])
+        await self.transfer(OTHER, outbound["membership_id"], payload=self.request(STORE))
+        returned = self.open_segment()
+        self.assertEqual(returned["membership_id"], original["membership_id"])
+        self.assertEqual([(row["store_id"], row["active"]) for row in self.members()],
+                         [(STORE, 1), (OTHER, 0)])
+        self.assertEqual(len({row["assignment_id"] for row in self.segments()}), 3)
+        attempts = [
+            (f"update_{column}", f"UPDATE store_memberships SET {column}={column} WHERE id=%s", (self.source_id,))
+            for column in ("id", "user_id", "store_id", "granted_at")
+        ]
+        attempts.extend((
+            ("delete", "DELETE FROM store_memberships WHERE id=%s", (self.source_id,)),
+            ("insert_granted_at", """INSERT INTO store_memberships (user_id,store_id,active,granted_at)
+                VALUES (%s,%s,0,UTC_TIMESTAMP(6))""", (self.employee["user_id"], STORE)),
+        ))
+        self.assert_runtime_writes_denied("store_memberships", attempts)
+        print("P2_01_OWNER_ENABLE_DISABLE_AND_ROUND_TRIP=PASS", flush=True)
+
+    async def test_service_record_runtime_preserves_assignment_and_denies_unapproved_writes(self):
+        initial = await self.confirm()
+        worker = await self.signed()
+        draft = await self.draft(worker)
+        identifier = draft["id"]
+        target = f"{BASE}/{identifier}"
+        edit = await self.post(worker, target + "/edit", self.row(revision=draft["revision"], note="Synthetic edit"))
+        self.assertEqual(edit.status_code, 200)
+        self.assertEqual((await self.submit(worker, edit.json()["record"])).status_code, 200)
+        await self.transfer()
+        alternative = self.open_segment()["assignment_id"]
+        self.assertNotEqual(alternative, initial["assignment_id"])
+        self.assertEqual(self.read("SELECT assignment_id,status,revision FROM service_records WHERE id=%s",
+                                   (identifier,)),
+                         [{"assignment_id": initial["assignment_id"], "status": "pending_review", "revision": 3}])
+
+        attempts = [
+            ("assignment_id_to_null", "UPDATE service_records SET assignment_id=NULL WHERE id=%s", (identifier,)),
+            ("assignment_id_to_other_valid_segment", "UPDATE service_records SET assignment_id=%s WHERE id=%s",
+             (alternative, identifier)),
+            ("delete", "DELETE FROM service_records WHERE id=%s", (identifier,)),
+        ]
+        attempts.extend(
+            (f"update_{column}", f"UPDATE service_records SET {column}={column} WHERE id=%s", (identifier,))
+            for column in ("id", "store_id", "membership_id", "employee_id", "created_by", "created_at")
+        )
+        columns = ", ".join(DRAFT_INSERT_COLUMNS)
+        values = ", ".join(
+            "%s" if column == "id" else "'draft'" if column == "status" else column
+            for column in DRAFT_INSERT_COLUMNS
+        )
+        for column in ("revision", "created_at", "updated_at", "submitted_at"):
+            value = "NULL" if column == "submitted_at" else column
+            attempts.append((f"insert_{column}", f"""INSERT INTO service_records ({columns}, {column})
+                SELECT {values}, {value} FROM service_records WHERE id=%s""", (uuid4().hex, identifier)))
+        self.assert_runtime_writes_denied("service_records", attempts)
+        print("P2_02_DRAFT_CREATE_EDIT_SUBMIT_AND_BINDING=PASS", flush=True)
+
     async def test_runtime_grants_allow_only_the_approved_assignment_writes(self):
         segment = await self.confirm()
         with synthetic_test_transaction(self.settings) as db:
@@ -557,10 +657,71 @@ class EmploymentTransferMigrationTests(unittest.TestCase):
         self.operator = work_db.WorkSettings.from_test_environ(migration=True)
         self.v3 = self.db.catalog_through(self._testMethodName, 3)
 
-    def rows(self, sql):
+    def rows(self, sql, params=()):
         with self.db.sql() as cursor:
-            cursor.execute(sql)
+            cursor.execute(sql, params)
             return cursor.fetchall()
+
+    def assert_runtime_least_privilege(self, version):
+        runtime = work_db.WorkSettings.from_test_environ()
+        runtime.require_synthetic_test()
+        self.assertNotEqual(runtime.username, self.operator.username)
+        account = f"{runtime.username}@localhost"
+        for activate_all in (False, True):
+            with work_db.connect(runtime) as connection, connection.cursor() as cursor:
+                work_db.check_scope(cursor, runtime)
+                if activate_all:
+                    cursor.execute("SET ROLE ALL")
+                cursor.execute("SELECT CURRENT_USER() AS account, CURRENT_ROLE() AS active_roles")
+                self.assertEqual(cursor.fetchone(), {"account": account, "active_roles": "NONE"})
+                for catalog in ("APPLICABLE_ROLES", "ENABLED_ROLES"):
+                    cursor.execute(f"SELECT ROLE_NAME, ROLE_HOST FROM INFORMATION_SCHEMA.{catalog}")
+                    self.assertFalse(cursor.fetchall())
+                cursor.execute("SHOW GRANTS")
+                grants = [next(iter(row.values())) for row in cursor.fetchall()]
+                cursor.execute("SHOW GRANTS FOR CURRENT_USER")
+                self.assertCountEqual(grants, [next(iter(row.values())) for row in cursor.fetchall()])
+        self.assertEqual(self.rows("SELECT @@GLOBAL.mandatory_roles AS roles"), [{"roles": ""}])
+        self.assertFalse(self.rows("SELECT 1 FROM mysql.role_edges"))
+        self.assertFalse(self.rows("SELECT 1 FROM mysql.default_roles"))
+
+        grantee = (f"'{runtime.username}'@'localhost'",)
+        self.assertEqual(self.rows("""SELECT PRIVILEGE_TYPE,IS_GRANTABLE FROM INFORMATION_SCHEMA.USER_PRIVILEGES
+            WHERE GRANTEE=%s""", grantee), [{"PRIVILEGE_TYPE": "USAGE", "IS_GRANTABLE": "NO"}])
+        self.assertEqual(self.rows("""SELECT TABLE_SCHEMA,PRIVILEGE_TYPE,IS_GRANTABLE
+            FROM INFORMATION_SCHEMA.SCHEMA_PRIVILEGES WHERE GRANTEE=%s""", grantee),
+                         [{"TABLE_SCHEMA": runtime.database, "PRIVILEGE_TYPE": "SELECT", "IS_GRANTABLE": "NO"}])
+        self.assertFalse(self.rows("""SELECT TABLE_NAME,PRIVILEGE_TYPE FROM INFORMATION_SCHEMA.TABLE_PRIVILEGES
+            WHERE GRANTEE=%s AND TABLE_SCHEMA=DATABASE()
+              AND TABLE_NAME IN ('store_memberships','service_records')""", grantee))
+        columns = self.rows("""SELECT TABLE_NAME,COLUMN_NAME,PRIVILEGE_TYPE,IS_GRANTABLE
+            FROM INFORMATION_SCHEMA.COLUMN_PRIVILEGES WHERE GRANTEE=%s AND TABLE_SCHEMA=DATABASE()
+              AND TABLE_NAME IN ('store_memberships','service_records')""", grantee)
+        insert_columns = DRAFT_INSERT_COLUMNS if version == 4 else DRAFT_INSERT_COLUMNS[:-1]
+        expected = {
+            ("store_memberships", "active", "UPDATE", "NO"),
+            *(("service_records", col, "INSERT", "NO") for col in insert_columns),
+            *(("service_records", col, "UPDATE", "NO") for col in DRAFT_UPDATE_COLUMNS),
+        }
+        if version == 4:
+            expected.update(("store_memberships", col, "INSERT", "NO") for col in ("user_id", "store_id", "active"))
+        self.assertEqual({tuple(row.values()) for row in columns}, expected)
+        real_columns = self.rows("""SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS
+            WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='service_records'""")
+        self.assertEqual(any(row["COLUMN_NAME"] == "assignment_id" for row in real_columns), version == 4)
+        print(f"RUNTIME_GRANT_CATALOG={version} account={account} global=USAGE schema=SELECT "
+              f"target_table_grants=0 record_insert_columns={len(insert_columns)} record_update_columns=15 "
+              f"default_roles=NONE all_roles=NONE mandatory_roles=NONE", flush=True)
+
+    def test_runtime_grants_are_rebuilt_for_legacy_and_current_catalogs(self):
+        # Returning to an old catalog must remove the v4-only column grant from the
+        # reused account even though dropping the database does not remove privileges.
+        v1 = self.db.catalog_through(self._testMethodName + "_001", 1)
+        v2 = self.db.catalog_through(self._testMethodName + "_002", 2)
+        for version, directory in ((4, MIGRATIONS), (1, v1), (2, v2), (3, self.v3), (4, MIGRATIONS)):
+            with self.subTest(version=version):
+                self.db.reset(directory=directory)
+                self.assert_runtime_least_privilege(version)
 
     def test_empty_database_and_repeat_apply_use_the_frozen_checksums(self):
         self.db.reset(migrate=False)
