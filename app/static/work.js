@@ -4,6 +4,7 @@ const workLedger = (() => {
   let state = null;
   let navigation = 0;
   const accessEnded = "当前无法继续使用。请重新登录，或联系负责人。";
+  const reviewRequired = "记工内容已保留，请联系负责人核对原任职和提交结果。";
   const form = () => byId("work-form");
   const money = number => {
     const digits = String(number).padStart(3, "0");
@@ -44,12 +45,16 @@ const workLedger = (() => {
     byId("work-page").hidden = true;
     byId("work-records").replaceChildren();
     byId("work-memberships").replaceChildren();
+    byId("work-recovery-items").replaceChildren();
+    byId("work-recovery").hidden = true;
+    byId("work-recovery").open = false;
     form().reset();
     form().hidden = true;
   }
 
   function fill(record) {
     state.editing = record;
+    state.draftAssignment = state.options.assignment_id;
     state.dirty = false;
     const fields = form().elements;
     form().reset();
@@ -71,10 +76,11 @@ const workLedger = (() => {
 
   function controls() {
     const locked = state.busy || Boolean(state.pending);
-    byId("work-fields").disabled = locked;
-    byId("work-save").disabled = locked;
-    byId("work-submit").disabled = locked || state.dirty;
-    byId("work-add").disabled = locked;
+    const canRecord = Boolean(state.options?.assignment_id);
+    byId("work-fields").disabled = locked || !canRecord;
+    byId("work-save").disabled = locked || !canRecord;
+    byId("work-submit").disabled = locked || !canRecord || state.dirty;
+    byId("work-add").disabled = locked || !canRecord;
     byId("work-retry").hidden = state.busy || !state.pending;
   }
 
@@ -89,16 +95,67 @@ const workLedger = (() => {
     return values;
   }
 
+  function loadPending(current) {
+    if (!current.key) return;
+    const raw = sessionStorage.getItem(current.key);
+    if (!raw) return;
+    try {
+      const item = JSON.parse(raw);
+      if (["create", "edit", "submit"].includes(item?.action) && /^[a-f0-9]{32}$/.test(item.payload?.request_key)
+          && item.payload.expected_assignment_id === current.options.assignment_id
+          && (item.action === "create" || /^[a-f0-9]{32}$/.test(item.id))) current.pending = item;
+    } catch {
+      // Keep unreadable content available for manual review.
+    }
+  }
+
+  function showRecovery(current) {
+    const items = byId("work-recovery-items");
+    items.replaceChildren();
+    function appendSnapshots(storage, pendingKey) {
+      for (let index = 0; index < storage.length; index++) {
+        const key = storage.key(index);
+        if (!key?.startsWith(current.storagePrefix) || key === pendingKey) continue;
+        const entry = addText(items, "details", "");
+        addText(entry, "summary", key.slice(current.storagePrefix.length).split(":")[0]);
+        const original = addText(entry, "textarea", "");
+        original.readOnly = true;
+        original.value = storage.getItem(key);
+      }
+    }
+    appendSnapshots(sessionStorage, current.pending ? current.key : null);
+    try {
+      // Imported legacy browser data is visible for review only, even if it looks current.
+      appendSnapshots(localStorage, null);
+    } catch {
+      // Browsers may disable persistent storage while allowing session storage.
+    }
+    byId("work-recovery").hidden = !items.childElementCount;
+  }
+
+  function finishPending(current, pending, preserve = false) {
+    const original = JSON.stringify(pending);
+    if (sessionStorage.getItem(current.key) !== original) return;
+    if (preserve) {
+      const recoveryKey = `${current.storagePrefix}${current.store.id}:review:${pending.payload.request_key}`;
+      const existing = sessionStorage.getItem(recoveryKey);
+      if (existing !== null && existing !== original) return;
+      sessionStorage.setItem(recoveryKey, original);
+    }
+    sessionStorage.removeItem(current.key);
+  }
+
   async function send() {
     const current = state;
     if (!current?.pending || current.busy) return;
-    const { action, payload, id } = current.pending;
+    const pending = current.pending;
+    const { action, payload, id } = pending;
     const url = current.base + "/records" + (action === "create" ? "" : `/${id}/${action}`);
     current.busy = true;
     controls();
     try {
       const { record } = await api(url, { method:"POST", body:payload, signal: AbortSignal.timeout(15000) });
-      sessionStorage.removeItem(current.key);
+      finishPending(current, pending);
       current.pending = null;
       if (state !== current) return;
       if (action === "submit") {
@@ -113,10 +170,16 @@ const workLedger = (() => {
       await refresh();
     } catch (error) {
       if (state !== current) return;
-      if ([400,403,404,409,415,422].includes(error.status)) {
-        sessionStorage.removeItem(current.key);
+      if ([400,403,404,409,415,422,428].includes(error.status)) {
+        try {
+          finishPending(current, pending, true);
+        } catch {
+          // The original pending value remains if the recovery copy could not be saved.
+        }
         current.pending = null;
-        notice(errorText(error));
+        showRecovery(current);
+        const assignmentChanged = error.status === 428 || error.message === "CURRENT_ASSIGNMENT_CHANGED";
+        notice(assignmentChanged ? reviewRequired : errorText(error));
       } else if (error.status === 401) {
         showLogin(accessEnded);
       } else {
@@ -130,9 +193,17 @@ const workLedger = (() => {
 
   function command(action, values, id) {
     if (state.busy || state.pending) return;
+    if (!state.draftAssignment || state.draftAssignment !== state.options?.assignment_id) {
+      notice(reviewRequired);
+      return;
+    }
     const request_key = crypto.randomUUID().replaceAll("-", "");
-    const snapshot = { action, id, payload: {...values,request_key} };
+    const snapshot = { action, id, payload: {...values,request_key,expected_assignment_id:state.draftAssignment} };
     try {
+      if (sessionStorage.getItem(state.key) !== null) {
+        notice(reviewRequired);
+        return;
+      }
       sessionStorage.setItem(state.key, JSON.stringify(snapshot));
     } catch {
       notice("浏览器无法暂存此操作。本次没有发送。");
@@ -189,6 +260,80 @@ const workLedger = (() => {
     }
   }
 
+  function employmentControls(line, current, member) {
+    const path = `${current.base}/memberships/${member.id}`;
+    const history = addText(line, "details", "");
+    addText(history, "summary", "任职历史");
+    const entries = addText(history, "ul", "");
+    history.addEventListener("toggle", async () => {
+      if (!history.open || state !== current) return;
+      entries.replaceChildren();
+      try {
+        const result = await api(path + "/employment-history");
+        if (state !== current) return;
+        for (const assignment of result.assignments) {
+          const start = assignment.effective_from ? localTime(assignment.effective_from) : "开始时间待核";
+          const end = assignment.effective_to ? localTime(assignment.effective_to) : "当前任职";
+          addText(entries, "li", `${assignment.store_name} · ${start} 至 ${end}`);
+        }
+        if (!result.assignments.length) addText(entries, "li", "暂无已确认的任职。");
+        for (const event of result.events.filter(item => item.operation === "employment_transfer")) {
+          addText(entries, "li", `${localTime(event.new_values.effective_from)} · 调店原因：${event.reason}`);
+        }
+      } catch (error) {
+        if (state !== current) return;
+        if (error.status === 401) showLogin(accessEnded);
+        else addText(entries, "li", errorText(error));
+      }
+    });
+    const targets = current.stores.filter(store => store.id !== current.store.id);
+    if (!member.current_assignment_id || !member.account_enabled || !targets.length) return;
+    const placement = addText(line, "details", "");
+    addText(placement, "summary", "调店");
+    const transferForm = addText(placement, "form", "");
+    const label = addText(transferForm, "label", "目标门店 ");
+    const select = addText(label, "select", "");
+    select.required = true;
+    select.append(new Option("请选择", ""), ...targets.map(store => new Option(store.name, store.id)));
+    const reason = addText(addText(transferForm, "label", "调店原因 "), "input", "");
+    reason.required = true;
+    reason.maxLength = 240;
+    let pending;
+    const transfer = addText(transferForm, "button", "确认调店", "local-link");
+    transfer.type = "submit";
+    transferForm.addEventListener("submit", async event => {
+      event.preventDefault();
+      if (state !== current) return;
+      const target = targets.find(store => store.id === select.value);
+      if (!target || !reason.value.trim()) {
+        notice("请选择目标门店并填写原因。");
+        (target ? reason : select).focus();
+        return;
+      }
+      const explanation = reason.value.trim();
+      if (!window.confirm(`${current.store.name} → ${target.name}。确认即生效，员工需要重新登录。继续？`)) return;
+      if (pending?.target_store_id !== target.id || pending?.reason !== explanation) {
+        pending = {target_store_id:target.id, reason:explanation,
+                   expected_assignment_id:member.current_assignment_id, request_key:crypto.randomUUID().replaceAll("-", "")};
+      }
+      transfer.disabled = true;
+      try {
+        await api(path + "/transfer", {method:"POST", body:pending});
+        if (state !== current) return;
+        await loadPermissions();
+        if (state === current) notice(`${current.store.name} → ${target.name}。员工现有登录已失效，需要重新登录。`);
+      } catch (error) {
+        if (state !== current) return;
+        if (error.status === 401) showLogin(accessEnded);
+        else if (error.message === "TARGET_MEMBERSHIP_AMBIGUOUS") notice("目标门店有多条授权，请负责人核对。");
+        else if (error.status === 409) notice("任职状态已变化，请刷新后核对调店结果。");
+        else notice(errorText(error));
+      } finally {
+        transfer.disabled = false;
+      }
+    });
+  }
+
   async function loadPermissions() {
     const current = state;
     if (current?.role !== "owner") return;
@@ -198,7 +343,8 @@ const workLedger = (() => {
       const options = byId("work-memberships");
       options.replaceChildren();
       for (const member of memberships) {
-        const line = addText(options,"form","","work-record");
+        const card = addText(options,"article","","work-record");
+        const line = addText(card,"form","");
         const status = [member.username, member.role === "manager" ? "店长" : "员工"];
         if (!member.account_enabled) status.push("账号已停用");
         const canConfirm = member.can_confirm_primary;
@@ -213,6 +359,7 @@ const workLedger = (() => {
         const input = addText(label,"input","");
         input.required = true;
         input.maxLength = 240;
+        if (member.role === "employee") employmentControls(card, current, member);
         const confirm = canConfirm ? addText(line,"button","确认主店","local-link") : null;
         const update = addText(line,"button",member.active ? "停用门店访问" : "恢复门店访问","local-link");
         const account = member.can_manage_account
@@ -294,7 +441,8 @@ const workLedger = (() => {
     showStatus();
     const root = "/api/work/stores/" + encodeURIComponent(selected.id);
     const employee = viewer.role === "employee";
-    state = { base:root, role:viewer.role, key:`beautyledger-work:${viewer.username}:${selected.id}`, editing:null };
+    state = { base:root, role:viewer.role, store:selected, stores,
+              storagePrefix:`beautyledger-work:${viewer.username}:`, editing:null };
     const storeSelect = byId("work-store");
     storeSelect.replaceChildren(...stores.map(store => new Option(store.name,store.id)));
     storeSelect.value = selected.id;
@@ -316,13 +464,14 @@ const workLedger = (() => {
         setText("work-identity",`${selected.name} · ${options.employee}`);
         byId("work-service").replaceChildren(...options.services.map(service => new Option(service.name,service.id)));
         byId("work-second").replaceChildren(new Option("无",""),...options.colleagues.map(person => new Option(person.name,person.id)));
-        const pending = JSON.parse(sessionStorage.getItem(state.key) || "null");
-        if (pending && ["create","edit","submit"].includes(pending.action) && /^[a-f0-9]{32}$/.test(pending.payload?.request_key)
-            && (pending.action === "create" || /^[a-f0-9]{32}$/.test(pending.id))) state.pending = pending;
+        if (options.assignment_id) state.key = `${state.storagePrefix}${selected.id}:assignment:${options.assignment_id}`;
+        loadPending(state);
+        showRecovery(state);
         controls();
       }
       await refresh();
       if (navigation !== sequence) return;
+      if (state.options?.can_record === false) notice("请联系负责人确认主店后再记工。");
       if (state.pending) void send();
       if (viewer.management) await loadPermissions();
     } catch (error) {

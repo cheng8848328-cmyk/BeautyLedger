@@ -22,6 +22,18 @@ def membership_change(active):
 
 
 class AssignmentFixture(WorkLedgerFixture):
+    def legacy_record(self, *, status="draft"):
+        subject = self.subject()
+        identifier = uuid4().hex
+        with synthetic_test_transaction(self.operator) as db:
+            db.execute("""INSERT INTO service_records (id,store_id,membership_id,employee_id,business_date,service_id,
+                service_name,original_price_cents,amount_cents,status,created_by,updated_by,submitted_at)
+                VALUES (%s,%s,%s,%s,%s,'care-60','Synthetic legacy service',6000,5900,%s,%s,%s,
+                    IF(%s='pending_review',UTC_TIMESTAMP(6),NULL))""",
+                (identifier, STORE, subject["id"], subject["employee_id"], DAY, status,
+                 subject["user_id"], subject["user_id"], status))
+        return {"id": identifier}
+
     def subject(self, username=EMPLOYEE):
         return self.read("""SELECT m.id,u.id AS user_id,u.employee_id FROM store_memberships m
             JOIN users u ON u.id=m.user_id WHERE u.username=%s AND m.store_id=%s""", (username, STORE))[0]
@@ -64,7 +76,7 @@ class PrimaryAssignmentTests(AssignmentFixture):
         self.assertEqual([row["id"] for row in before_stores["stores"]], [STORE])
         before_members = (await owner.get(directory)).json()["memberships"]
         self.assertFalse(next(row["primary_confirmed"] for row in before_members if row["id"] == subject["id"]))
-        draft = await self.draft(employee)
+        draft = self.legacy_record()
         identity = "SELECT * FROM service_records"
         before_record = self.read(identity)[0]
         before_time = self.read("SELECT UTC_TIMESTAMP(6) AS now")[0]["now"]
@@ -140,7 +152,7 @@ class PrimaryAssignmentTests(AssignmentFixture):
     async def test_confirmed_scope_cannot_change_store_and_suspension_revokes_the_old_session(self):
         owner = await self.signed("demo-owner")
         employee = await self.signed()
-        draft = await self.draft(employee)
+        draft = self.legacy_record()
         other = self.alternative()
         prior_detail = BASE + "/" + draft["id"]
         primary = access_path(STORE, self.subject()["id"])
@@ -224,7 +236,7 @@ class PrimaryAssignmentTests(AssignmentFixture):
         self.assertEqual((await employee.get(f"/api/work/stores/{STORE}/options")).status_code, 200)
         self.assertEqual(self.read("SELECT operation FROM record_audit_logs"), [{"operation":"confirm_primary_store"}])
 
-    async def test_database_rejects_duplicate_open_primary_and_history_rewrites(self):
+    async def test_database_rejects_duplicate_open_primary_and_protects_history_fields(self):
         alternate = self.alternative()
         owner = await self.signed("demo-owner")
         path = access_path(STORE, self.subject()["id"]) + "/primary"
@@ -237,11 +249,11 @@ class PrimaryAssignmentTests(AssignmentFixture):
             with self.subTest(code=code), self.assertRaises(DatabaseUnavailable) as rejected:
                 self.insert_fixture_segment(alternate, start, end, substitute)
             self.assertEqual(rejected.exception.__cause__.args[0], code)
-        for statement in ("UPDATE employment_assignments SET effective_to=UTC_TIMESTAMP(6)",
-                          "DELETE FROM employment_assignments"):
+        for statement, code in (("UPDATE employment_assignments SET effective_from=effective_from", 1143),
+                                ("DELETE FROM employment_assignments", 1142)):
             with self.subTest(statement=statement), self.assertRaises(DatabaseUnavailable) as denied:
                 with synthetic_test_transaction(self.settings) as db:
                     db.execute(statement)
-            self.assertEqual(denied.exception.__cause__.args[0], 1142)
+            self.assertEqual(denied.exception.__cause__.args[0], code)
         self.assertEqual(self.read("SELECT store_id,effective_to FROM employment_assignments"),
                          [{"store_id": STORE, "effective_to": None}])
