@@ -181,7 +181,7 @@ class EmploymentTransferTests(AssignmentFixture):
         self.assertEqual(created.status_code, 200, created.text)
         b_record = created.json()["record"]
         self.assertEqual((await self.post(moved, records(OTHER) + f"/{b_record['id']}/submit",
-                                        {"request_key": uuid4().hex, "revision": b_record["revision"]})).status_code, 200)
+                                        self.record_command(revision=b_record["revision"]))).status_code, 200)
         self.assertEqual((await manager_b.get(records(OTHER) + "/" + b_record["id"])).status_code, 200)
         self.assertEqual((await manager_a.get(records(OTHER) + "/" + b_record["id"])).status_code, 404)
         await self.transfer(OTHER, second["membership_id"], payload=self.request(STORE))
@@ -192,7 +192,9 @@ class EmploymentTransferTests(AssignmentFixture):
         for identifier in (legacy, draft["id"]):
             self.assertEqual((await returned.get(f"{BASE}/{identifier}")).status_code, 404)
             self.assertEqual((await manager_a.get(f"{BASE}/{identifier}")).status_code, 200)
-        self.assertEqual((await self.post(returned, BASE, create_first)).status_code, 404)
+        replay = await self.post(returned, BASE, create_first)
+        self.assertEqual(replay.status_code, 200)
+        self.assertEqual(replay.json()["record"], draft)
         a, b, a_return = self.segments()
         self.assertEqual((a["membership_id"], a_return["membership_id"]), (self.source_id, self.source_id))
         self.assertEqual(len({a["assignment_id"], b["assignment_id"], a_return["assignment_id"]}), 3)
@@ -221,6 +223,267 @@ class EmploymentTransferTests(AssignmentFixture):
         self.assertEqual(history["events"][0]["new_values"]["request_id"], result.headers["x-request-id"])
         for store, identifier in ((STORE, legacy), (OTHER, b_record["id"])):
             self.assertEqual((await self.owner.get(records(store) + "/" + identifier, params={"history": True})).status_code, 200)
+
+    async def test_unsent_draft_and_existing_key_remain_bound_after_returning_to_same_store(self):
+        original = await self.confirm()
+        worker = await self.signed()
+        options = (await worker.get(f"/api/work/stores/{STORE}/options")).json()
+        self.assertEqual(options["assignment_id"], str(original["assignment_id"]))
+        unsent = self.row(expected_assignment_id=options["assignment_id"])
+        sent = self.row(expected_assignment_id=options["assignment_id"])
+
+        transport = httpx.ASGITransport.handle_async_request
+        committed = None
+
+        async def lose_response(adapter, request):
+            nonlocal committed
+            response = await transport(adapter, request)
+            self.assertEqual(response.status_code, 200)
+            committed = json.loads(await response.aread())
+            await response.aclose()
+            raise httpx.ReadError("Synthetic response loss after commit", request=request)
+
+        with patch.object(httpx.ASGITransport, "handle_async_request", lose_response):
+            with self.assertRaises(httpx.ReadError):
+                await self.post(worker, BASE, sent)
+        before_retry = self.state()
+        replay = await self.post(worker, BASE, sent)
+        self.assertEqual(replay.status_code, 200)
+        self.assertEqual(replay.json(), committed)
+        conflict = await self.post(worker, BASE, {**sent, "amount_cents": sent["amount_cents"] + 1})
+        self.assertEqual(conflict.status_code, 409)
+        self.assertEqual(self.state(), before_retry)
+
+        await self.transfer()
+        away = self.open_segment()
+        self.assertEqual((await self.post(worker, BASE, sent)).status_code, 401)
+        moved = await self.signed()
+        another = await self.signed("demo-jc-02")
+        at_b = self.state()
+        replay = await self.post(moved, BASE, sent)
+        self.assertEqual(replay.status_code, 200)
+        self.assertEqual(replay.json(), committed)
+        self.assertEqual((await moved.get(BASE + "/" + committed["record"]["id"])).status_code, 404)
+        self.assertEqual((await self.post(moved, records(OTHER), sent)).status_code, 409)
+        self.assertEqual((await self.post(another, BASE, sent)).status_code, 409)
+        self.assertEqual(self.state(), at_b)
+        await self.transfer(OTHER, away["membership_id"], payload=self.request(STORE))
+        returned = await self.signed()
+        current = self.open_segment()
+        self.assertEqual(current["membership_id"], original["membership_id"])
+        self.assertNotEqual(current["assignment_id"], original["assignment_id"])
+        options = (await returned.get(f"/api/work/stores/{STORE}/options")).json()
+        self.assertEqual(options["assignment_id"], str(current["assignment_id"]))
+
+        before_stale = self.state()
+        rejected = await self.post(returned, BASE, unsent)
+        self.assertEqual(rejected.status_code, 409)
+        self.assertEqual(rejected.json()["error"]["code"], "CURRENT_ASSIGNMENT_CHANGED")
+        replay = await self.post(returned, BASE, sent)
+        self.assertEqual(replay.status_code, 200)
+        self.assertEqual(replay.json(), committed)
+        self.assertEqual((await self.post(returned, BASE, {**sent, "amount_cents": 999})).status_code, 409)
+        changed = await self.post(returned, BASE, {**sent, "expected_assignment_id": options["assignment_id"]})
+        self.assertEqual(changed.status_code, 409)
+        wrong_store = await self.post(returned, BASE, self.row(expected_assignment_id=away["assignment_id"]))
+        self.assertEqual(wrong_store.status_code, 409)
+        self.assertEqual(wrong_store.json()["error"]["code"], "CURRENT_ASSIGNMENT_CHANGED")
+        self.assertEqual(self.state(), before_stale)
+        self.assertFalse(self.read("SELECT receipt FROM record_requests WHERE request_key=%s", (unsent["request_key"],)))
+        self.assertEqual(self.read("SELECT assignment_id FROM service_records"), [{"assignment_id": original["assignment_id"]}])
+
+        new = await self.draft(returned, expected_assignment_id=options["assignment_id"])
+        self.assertEqual(self.read("SELECT assignment_id FROM service_records WHERE id=%s", (new["id"],)),
+                         [{"assignment_id": current["assignment_id"]}])
+
+    async def test_closed_assignment_recovers_edit_and_submit_receipts_without_writes(self):
+        await self.confirm()
+        worker = await self.signed()
+        draft = await self.draft(worker)
+        target = BASE + "/" + draft["id"]
+
+        edit = self.row(revision=draft["revision"], amount_cents=3100)
+        edited = await self.post(worker, target + "/edit", edit)
+        self.assertEqual(edited.status_code, 200, edited.text)
+        self.assertEqual(edited.json()["record"]["status"], "draft")
+        submit = self.record_command(revision=edited.json()["record"]["revision"])
+        submitted = await self.post(worker, target + "/submit", submit)
+        self.assertEqual(submitted.status_code, 200, submitted.text)
+        self.assertEqual(submitted.json()["record"]["status"], "pending_review")
+
+        await self.transfer()
+        moved = await self.signed()
+        before_replays = self.state()
+        self.assertEqual((await moved.get(target)).status_code, 404)
+        for operation, payload, original in (("edit", edit, edited), ("submit", submit, submitted)):
+            with self.subTest(operation=operation):
+                url = target + "/" + operation
+                self.assertEqual((await self.post(worker, url, payload)).status_code, 401)
+                replay = await self.post(moved, url, payload)
+                self.assertEqual(replay.status_code, 200, replay.text)
+                self.assertEqual(replay.json(), original.json())
+                conflict = await self.post(moved, url, {**payload, "revision": payload["revision"] + 1})
+                self.assertEqual(conflict.status_code, 409)
+                stale = await self.post(moved, url, {**payload, "request_key": uuid4().hex})
+                self.assertEqual(stale.status_code, 409)
+                self.assertEqual(stale.json()["error"]["code"], "CURRENT_ASSIGNMENT_CHANGED")
+        self.assertEqual(self.state(), before_replays)
+
+    async def test_record_writes_require_the_right_employee_assignment(self):
+        await self.confirm()
+        other = self.subject("demo-jc-02")
+        confirmed = await self.post(self.owner, access_path(STORE, other["id"]) + "/primary", REASON)
+        self.assertEqual(confirmed.status_code, 200, confirmed.text)
+        other_assignment = self.read("SELECT assignment_id FROM employment_assignments WHERE user_id=%s",
+                                     (other["user_id"],))[0]["assignment_id"]
+        worker = await self.signed()
+        original = await self.draft(worker)
+        target = BASE + "/" + original["id"]
+        baseline = self.state()
+        for url, payload in ((BASE, self.row()), (target + "/edit", self.row(revision=original["revision"])),
+                             (target + "/submit", self.record_command(revision=original["revision"]))):
+            with self.subTest(url=url):
+                legacy = {key: value for key, value in payload.items() if key != "expected_assignment_id"}
+                absent = await self.post(worker, url, legacy)
+                self.assertEqual(absent.status_code, 428)
+                self.assertEqual(absent.json()["error"]["code"], "RECORD_ASSIGNMENT_REQUIRED")
+                for reference in (other_assignment, "18446744073709551615"):
+                    rejected = await self.post(worker, url, {**payload, "expected_assignment_id": reference})
+                    self.assertEqual(rejected.status_code, 409)
+                    self.assertEqual(rejected.json()["error"]["code"], "CURRENT_ASSIGNMENT_CHANGED")
+        self.assertEqual(self.state(), baseline)
+
+    def wait_for_account_lock(self, connections):
+        holder, waiter = connections.get(timeout=8), connections.get(timeout=8)
+        self.assertNotEqual(holder, waiter)
+        deadline = monotonic() + 5
+        with self.db.sql() as admin:
+            while monotonic() < deadline:
+                admin.execute("""SELECT 1 FROM performance_schema.data_lock_waits w
+                    JOIN performance_schema.data_locks l ON l.ENGINE_LOCK_ID=w.REQUESTING_ENGINE_LOCK_ID
+                    JOIN performance_schema.threads requesting ON requesting.THREAD_ID=w.REQUESTING_THREAD_ID
+                    JOIN performance_schema.threads blocking ON blocking.THREAD_ID=w.BLOCKING_THREAD_ID
+                    WHERE l.OBJECT_SCHEMA=DATABASE() AND l.OBJECT_NAME='users'
+                    AND requesting.PROCESSLIST_ID=%s AND blocking.PROCESSLIST_ID=%s LIMIT 1""", (waiter, holder))
+                if admin.fetchone():
+                    return
+                sleep(0.02)
+        self.fail("The second MySQL connection did not wait on the employee account lock")
+
+    @staticmethod
+    def observe_connection(cursor, connections):
+        cursor.execute("SELECT CONNECTION_ID() AS id")
+        connections.put(cursor.fetchone()["id"])
+
+    async def record_write_before_transfer(self, *, edit):
+        original = await self.confirm()
+        worker = await self.signed()
+        draft = await self.draft(worker) if edit else None
+        url = f"{BASE}/{draft['id']}/edit" if edit else BASE
+        body = self.row(revision=draft["revision"], amount_cents=3100) if edit else self.row()
+        transfer_body = self.request()
+        entered, release = Event(), Event()
+        connections = SimpleQueue()
+        draft_values = work_ledger.draft_values
+        lock_member = work_ledger.lock_managed_membership
+
+        def pause_write(cursor, *args):
+            self.observe_connection(cursor, connections)
+            entered.set()
+            if not release.wait(15):
+                raise TimeoutError("Synthetic record write did not resume")
+            return draft_values(cursor, *args)
+
+        def track_transfer(cursor, *args):
+            self.observe_connection(cursor, connections)
+            return lock_member(cursor, *args)
+
+        with patch.object(work_ledger, "draft_values", side_effect=pause_write), \
+             patch.object(work_ledger, "lock_managed_membership", side_effect=track_transfer):
+            tasks = [asyncio.create_task(self.post(worker, url, body))]
+            try:
+                self.assertTrue(await asyncio.to_thread(entered.wait, 8))
+                tasks.append(asyncio.create_task(self.transfer(payload=transfer_body)))
+                await asyncio.to_thread(self.wait_for_account_lock, connections)
+                self.assertFalse(tasks[1].done())
+            finally:
+                release.set()
+                results = await asyncio.gather(*tasks)
+        written, moved = results
+        self.assertEqual((written.status_code, moved.status_code), (200, 200))
+        record = written.json()["record"]
+        self.assertEqual(self.read("SELECT id,assignment_id,store_id,revision FROM service_records"),
+                         [{"id": record["id"], "assignment_id": original["assignment_id"],
+                           "store_id": STORE, "revision": 2 if edit else 1}])
+        operation = "edit_draft" if edit else "create_draft"
+        self.assertEqual(self.read("SELECT operation FROM record_audit_logs WHERE operation=%s", (operation,)),
+                         [{"operation": operation}])
+        self.assertEqual(len(self.read("SELECT receipt FROM record_requests WHERE request_key=%s", (body["request_key"],))), 1)
+        self.assertEqual((await worker.get("/api/auth/session")).status_code, 401)
+        print(f"REC01_CONCURRENCY {operation}_first MYSQL_USERS_LOCK_WAIT=PASS original_assignment=preserved", flush=True)
+
+    async def test_insert_precedes_transfer_with_real_mysql_lock_wait(self):
+        await self.record_write_before_transfer(edit=False)
+
+    async def test_edit_precedes_transfer_with_real_mysql_lock_wait(self):
+        await self.record_write_before_transfer(edit=True)
+
+    async def test_transfer_precedes_insert_with_real_mysql_lock_wait(self):
+        await self.confirm()
+        worker = await self.signed()
+        body, transfer_body = self.row(), self.request()
+        entered, release = Event(), Event()
+        connections = SimpleQueue()
+        revoke = work_ledger.revoke_all_sessions
+        resolve = work_ledger.resolve
+
+        def pause_transfer(cursor, *args):
+            self.observe_connection(cursor, connections)
+            entered.set()
+            if not release.wait(15):
+                raise TimeoutError("Synthetic transfer did not resume")
+            return revoke(cursor, *args)
+
+        def track_employee(cursor, request, **kwargs):
+            if not kwargs.get("exclusive"):
+                self.observe_connection(cursor, connections)
+            return resolve(cursor, request, **kwargs)
+
+        with patch.object(work_ledger, "revoke_all_sessions", side_effect=pause_transfer), \
+             patch.object(work_ledger, "resolve", side_effect=track_employee):
+            tasks = [asyncio.create_task(self.transfer(payload=transfer_body))]
+            try:
+                self.assertTrue(await asyncio.to_thread(entered.wait, 8))
+                tasks.append(asyncio.create_task(self.post(worker, BASE, body)))
+                await asyncio.to_thread(self.wait_for_account_lock, connections)
+                self.assertFalse(tasks[1].done())
+            finally:
+                release.set()
+                results = await asyncio.gather(*tasks)
+        self.assertEqual([item.status_code for item in results], [200, 401])
+        moved = await self.signed()
+        before = self.state()
+        retried = await self.post(moved, BASE, body)
+        self.assertEqual(retried.status_code, 409)
+        self.assertEqual(retried.json()["error"]["code"], "CURRENT_ASSIGNMENT_CHANGED")
+        self.assertFalse(self.read("SELECT id FROM service_records"))
+        self.assertFalse(self.read("SELECT receipt FROM record_requests WHERE request_key=%s", (body["request_key"],)))
+        self.assertEqual(self.state(), before)
+        print("REC01_CONCURRENCY transfer_first MYSQL_USERS_LOCK_WAIT=PASS old_cookie=401 fresh_retry=409", flush=True)
+
+    async def test_employee_insert_rollback_leaves_no_receipt_and_retries(self):
+        await self.confirm()
+        worker = await self.signed()
+        body = self.row()
+        before = self.state()
+        with reject_mysql_write(self.db, "INSERT", "record_audit_logs", "NEW.operation='create_draft'"):
+            self.assertEqual((await self.post(worker, BASE, body)).status_code, 503)
+        self.assertEqual(self.state(), before)
+        written = await self.post(worker, BASE, body)
+        self.assertEqual(written.status_code, 200)
+        self.assertEqual((await self.post(worker, BASE, body)).json(), written.json())
+        self.assertEqual(len(self.read("SELECT id FROM service_records")), 1)
+        print("REC01_CONCURRENCY draft_audit_fault=503 rollback_and_retry=PASS", flush=True)
 
     async def test_target_existing_active_membership_is_reused(self):
         await self.confirm()

@@ -8,7 +8,7 @@ from uuid import uuid4
 from typing import Annotated
 
 from fastapi import Depends, HTTPException, Request
-from pydantic import BaseModel, ConfigDict, Field, StrictInt, StringConstraints, field_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, StrictInt, StringConstraints, field_validator
 
 from .work_auth import (
     CURRENT_PRIMARY_ASSIGNMENT, HAS_ASSIGNMENT_HISTORY, memberships, require_origin,
@@ -22,6 +22,17 @@ from .work_mfa_policy import issue_enrollment
 Slug = Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9-]{0,31}$")]
 WorkID = Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{32}$")]
 Cents = Annotated[StrictInt, Field(ge=0, le=999999999)]
+
+
+def assignment_reference(value):
+    if type(value) is int:
+        return value
+    if isinstance(value, str) and re.fullmatch(r"[1-9][0-9]{0,19}", value):
+        return int(value)
+    raise ValueError("Expected an assignment identifier")
+
+
+AssignmentID = Annotated[int, BeforeValidator(assignment_reference), Field(gt=0, le=18446744073709551615)]
 RECORD_COLUMNS = """SELECT r.id,r.business_date,r.service_id,r.service_name,r.original_price_cents,r.amount_cents,
     r.discount_cents,r.gift_reason,r.booking_reference,r.note,r.status,r.revision,r.employee_id,
     r.second_employee_id,r.created_at,r.updated_at,r.submitted_at,e.name AS employee_name,
@@ -37,7 +48,11 @@ class Command(BaseModel):
     request_key: WorkID
 
 
-class Draft(Command):
+class RecordCommand(Command):
+    expected_assignment_id: AssignmentID | None = None
+
+
+class Draft(RecordCommand):
     business_date: Annotated[str, StringConstraints(pattern=r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")]
     service_id: Slug
     amount_cents: Cents
@@ -59,7 +74,7 @@ class EditDraft(Draft):
     revision: Annotated[StrictInt, Field(ge=1, le=4294967294)]
 
 
-class SubmitDraft(Command):
+class SubmitDraft(RecordCommand):
     revision: Annotated[StrictInt, Field(ge=1, le=4294967294)]
 
 
@@ -82,17 +97,8 @@ class ChangeAccount(AccessCommand):
 
 
 class TransferEmployment(AccessCommand):
-    expected_assignment_id: Annotated[int, Field(gt=0, le=18446744073709551615)]
+    expected_assignment_id: AssignmentID
     target_store_id: Slug
-
-    @field_validator("expected_assignment_id", mode="before")
-    @classmethod
-    def assignment_reference(cls, value):
-        if type(value) is int:
-            return value
-        if isinstance(value, str) and re.fullmatch(r"[1-9][0-9]{0,19}", value):
-            return int(value)
-        raise ValueError("Expected an assignment identifier")
 
 
 class ApprovedHistorySummary(BaseModel):
@@ -142,7 +148,8 @@ def owner_managed_account(cursor, request, store, identifier):
 
 
 def open_primary_assignment(cursor, employee_id):
-    cursor.execute(f"""SELECT a.assignment_id, a.membership_id, ({CURRENT_PRIMARY_ASSIGNMENT}) AS is_current
+    cursor.execute(f"""SELECT a.assignment_id, a.membership_id, a.user_id, a.store_id,
+        ({CURRENT_PRIMARY_ASSIGNMENT}) AS is_current
         FROM employment_assignments a WHERE a.open_employee_id=%s FOR SHARE""",
         (employee_id,))
     return cursor.fetchone()
@@ -236,8 +243,12 @@ def record_revocation(cursor, actor, store, target, count, cause, reason, reques
           {"user_id": target, "sessions": 0, "cause": cause, "request_id": request_id, **reference}, reason)
 
 
+def command_digest(content):
+    return sha256(json.dumps(content, sort_keys=True).encode()).digest()
+
+
 def reserve_command(cursor, actor, key, content):
-    digest = sha256(json.dumps(content, sort_keys=True).encode()).digest()
+    digest = command_digest(content)
     cursor.execute("""INSERT INTO record_requests(actor_id,request_key,request_hash) VALUES (%s,%s,%s)
         ON DUPLICATE KEY UPDATE receipt=receipt""", (actor.id,key,digest))
     cursor.execute("SELECT request_hash,receipt FROM record_requests WHERE actor_id=%s AND request_key=%s FOR UPDATE",
@@ -354,15 +365,48 @@ def draft_values(cursor, actor, store, body, before):
             body.booking_reference, body.note)
 
 
+def closed_assignment_receipt(cursor, actor, store, body, operation, identifier):
+    cursor.execute("""SELECT membership_id FROM employment_assignments WHERE assignment_id=%s
+        AND employee_id=%s AND user_id=%s AND store_id=%s AND effective_to<=UTC_TIMESTAMP(6) FOR SHARE""",
+        (body.expected_assignment_id, actor.employee_id, actor.id, store))
+    original = cursor.fetchone()
+    if original is None:
+        return None
+    content = [operation, store, original["membership_id"], identifier, body.model_dump(exclude={"request_key"})]
+    cursor.execute("""SELECT request_hash,receipt FROM record_requests
+        WHERE actor_id=%s AND request_key=%s FOR SHARE""", (actor.id, body.request_key))
+    saved = cursor.fetchone()
+    if not saved or saved["receipt"] is None:
+        raise HTTPException(409, "CURRENT_ASSIGNMENT_CHANGED")
+    if saved["request_hash"] != command_digest(content):
+        raise HTTPException(409)
+    # Return the original response only. A closed assignment never regains record access or writes.
+    return json.loads(saved["receipt"])
+
+
 def write_record(settings, request, store, body, operation, identifier=None):
+    if body.expected_assignment_id is None:
+        # Older pages discard the persisted draft on 422. Require review without clearing it.
+        raise HTTPException(428, "RECORD_ASSIGNMENT_REQUIRED")
     with work_transaction(settings) as cursor:
+        # The account lock acquired by resolve is held through commit. Transfer must
+        # take it exclusively before changing memberships, closing tenure or revoking sessions.
         actor = resolve(cursor, request)
-        member = require_store(cursor, actor, store, lock=True)
+        member = next((row for row in memberships(cursor, actor, lock=True) if row["id"] == store), None)
         if actor.role != "employee":
-            raise HTTPException(403)
-        assignment = open_primary_assignment(cursor, actor.employee_id)
-        if assignment is None or not assignment["is_current"] or assignment["membership_id"] != member["membership_id"]:
-            raise HTTPException(409, "PRIMARY_STORE_CONFIRMATION_REQUIRED")
+            raise HTTPException(403 if member else 404)
+        assignment = open_primary_assignment(cursor, actor.employee_id) if member else None
+        if (not assignment or not assignment["is_current"] or
+                (assignment["assignment_id"], assignment["membership_id"], assignment["user_id"], assignment["store_id"]) !=
+                (body.expected_assignment_id, member["membership_id"], actor.id, store)):
+            receipt = closed_assignment_receipt(cursor, actor, store, body, operation, identifier)
+            if receipt is not None:
+                return receipt
+            if member is None:
+                raise HTTPException(404)
+            if not assignment or not assignment["is_current"]:
+                raise HTTPException(409, "PRIMARY_STORE_CONFIRMATION_REQUIRED")
+            raise HTTPException(409, "CURRENT_ASSIGNMENT_CHANGED")
         content = [operation, store, member["membership_id"], identifier, body.model_dump(exclude={"request_key"})]
         receipt = reserve_command(cursor, actor, body.request_key, content)
         if receipt is not None:
@@ -449,9 +493,11 @@ def register_work_ledger(app, settings):
             services = cursor.fetchall()
             people = staff_at(cursor, store)
             assignment = open_primary_assignment(cursor, actor.employee_id)
-            can_record = bool(assignment and assignment["is_current"] and assignment["membership_id"] == member["membership_id"])
+            can_record = bool(assignment and assignment["is_current"] and
+                              (assignment["membership_id"], assignment["user_id"], assignment["store_id"]) ==
+                              (member["membership_id"], actor.id, store))
             return {"mode": MODE, "services": services, "employee": next((p["name"] for p in people if p["id"] == actor.employee_id), ""),
-                    "can_record": can_record,
+                    "can_record": can_record, "assignment_id": str(assignment["assignment_id"]) if can_record else None,
                     "colleagues": [p for p in people if p["id"] != actor.employee_id]}
 
     @app.get("/api/work/stores/{store}/records")

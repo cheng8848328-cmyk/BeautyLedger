@@ -142,9 +142,15 @@ class WorkLedgerFixture(unittest.IsolatedAsyncioTestCase):
     def post(self, client, url, payload):
         return client.post(url,json=payload,headers={"Origin":self.settings.origin})
 
-    @staticmethod
-    def row(**overrides):
-        return {"business_date":DAY,"service_id":"care-60","amount_cents":5999,"request_key":uuid4().hex,**overrides}
+    def record_command(self, **overrides):
+        rows = self.read("""SELECT a.assignment_id FROM employment_assignments a
+            JOIN users u ON u.id=a.user_id WHERE u.username='demo-jc-01' AND a.effective_to IS NULL""")
+        # Use a well-formed reference even in tests where the employee has no current assignment.
+        assignment_id = str(rows[0]["assignment_id"]) if rows else "1"
+        return {"request_key": uuid4().hex, "expected_assignment_id": assignment_id, **overrides}
+
+    def row(self, **overrides):
+        return self.record_command(business_date=DAY, service_id="care-60", amount_cents=5999) | overrides
 
     async def draft(self, client, **overrides):
         response = await self.post(client, BASE, self.row(**overrides))
@@ -153,7 +159,7 @@ class WorkLedgerFixture(unittest.IsolatedAsyncioTestCase):
 
     async def submit(self, client, record, **overrides):
         return await self.post(client,f"{BASE}/{record['id']}/submit",
-                               {"revision":record["revision"],"request_key":uuid4().hex,**overrides})
+                               self.record_command(revision=record["revision"]) | overrides)
 
     def read(self, sql, parameters=()):
         with synthetic_test_transaction(self.operator) as db:

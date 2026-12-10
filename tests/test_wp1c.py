@@ -5,10 +5,32 @@ from fastapi import HTTPException
 from pydantic import ValidationError
 
 from app.work_auth import Actor
-from app.work_ledger import ApprovedHistorySummary, EmployeeHistorySummary, TransferEmployment, transfer_employment
+from app.work_ledger import (
+    ApprovedHistorySummary, Draft, EditDraft, EmployeeHistorySummary, SubmitDraft, TransferEmployment,
+    transfer_employment, write_record,
+)
 
 
 class TransferContractTests(unittest.TestCase):
+    def test_record_write_contract_requires_an_unambiguous_assignment(self):
+        draft = {"business_date": "2026-12-01", "service_id": "care-60", "amount_cents": 6000}
+        for model, fields in ((Draft, draft), (EditDraft, {**draft, "revision": 1}),
+                              (SubmitDraft, {"revision": 1})):
+            body = {"request_key": "a" * 32, **fields}
+            legacy = model.model_validate(body)
+            with self.subTest(model=model), patch("app.work_ledger.work_transaction") as transaction:
+                with self.assertRaises(HTTPException) as denied:
+                    write_record(None, Mock(), "joo-chiat", legacy, "create_draft")
+                self.assertEqual((denied.exception.status_code, denied.exception.detail),
+                                 (428, "RECORD_ASSIGNMENT_REQUIRED"))
+                transaction.assert_not_called()
+            for invalid in (0, True, 1.5, "01", "18446744073709551616"):
+                with self.subTest(model=model, invalid=invalid), self.assertRaises(ValidationError):
+                    model.model_validate({**body, "expected_assignment_id": invalid})
+            left = model.model_validate({**body, "expected_assignment_id": "9007199254740993"})
+            right = model.model_validate({**body, "expected_assignment_id": 9007199254740993})
+            self.assertEqual(left.model_dump(), right.model_dump())
+
     def test_transfer_request_only_accepts_the_approved_fields(self):
         body = {"request_key": "a" * 32, "expected_assignment_id": "18446744073709551615",
                 "target_store_id": "jalan-sultan", "reason": "Synthetic review"}

@@ -90,6 +90,12 @@ jobs:
       - name: Run offline database-guard tests
         shell: pwsh
         run: python -B -W error -m unittest discover -s tests -p test_wp10a.py -v
+      - name: Run WP1c record contracts
+        shell: pwsh
+        run: python -B -W error -m unittest discover -s tests -p test_wp1c.py -v
+      - name: Run WP1c browser queue regression
+        shell: pwsh
+        run: node --test tests/test_wp1c_browser_queue.cjs
       - name: Run isolated MySQL, migrations, MFA and full browser suites
         shell: pwsh
         env:

@@ -139,7 +139,7 @@ async function connect(address, owner) {
   return socket;
 }
 
-async function browserScenario(executable, width, height, touch, target) {
+async function browserScenario(executable, width, height, touch, target, paired) {
   target?.signal.throwIfAborted();
   assert.ok(existsSync(executable), "Browser missing: " + executable);
   const temp = await realpath(tmpdir());
@@ -334,6 +334,11 @@ async function browserScenario(executable, width, height, touch, target) {
     await waitFor(visible("#login-page"));
     if (work) {
       assert.ok(await evaluate("location.origin") === base.origin, "Unexpected browser test origin.");
+      if (paired) {
+        await login("demo-jc-01", accounts["demo-jc-01"]);
+        await waitFor(visible("#work-page"));
+        return await paired(evaluate);
+      }
       const amount = `${width}.${executable === chrome ? "83" : "27"}`;
       const finalAmount = amount.replace(/\d$/, "9");
       await login("demo-jc-01", accounts["demo-jc-01"]);
@@ -484,6 +489,37 @@ async function browserScenario(executable, width, height, touch, target) {
   }
 }
 
+async function concurrentProfiles(target) {
+  const key = randomBytes(16).toString("hex");
+  let ready = 0;
+  async function submit(evaluate) {
+    ready++;
+    await poll(() => ready === 2, "two isolated profiles ready to submit", target.signal, 40000);
+    return evaluate(`(async () => {
+      const scope = (await (await fetch('/api/stores')).json()).stores[0];
+      const path = '/api/work/stores/' + encodeURIComponent(scope.id);
+      const {assignment_id} = await (await fetch(path + '/options')).json();
+      const response = await fetch(path + '/records', {method:'POST', headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({expected_assignment_id:assignment_id, request_key:${JSON.stringify(key)},
+                             business_date:'2026-12-01', service_id:'care-60', amount_cents:2719})});
+      const result = await response.json();
+      return {status:response.status, id:result.record?.id, revision:result.record?.revision};
+    })()`);
+  }
+  const results = await Promise.allSettled([
+    browserScenario(chrome, 1280, 800, false, target, submit),
+    browserScenario(chrome, 390, 844, true, target, submit),
+  ]);
+  const failure = results.find(result => result.status === "rejected");
+  if (failure) throw failure.reason;
+  const [first, second] = results.map(result => result.value);
+  assert.equal(first.status, 200);
+  assert.match(first.id, /^[a-f0-9]{32}$/);
+  assert.equal(first.revision, 1);
+  assert.deepEqual(second, first);
+  console.log("REC01_BROWSER_PAIR=PASS profiles=2 equivalent_receipts=1");
+}
+
 (async () => {
   const owned = work ? startWorkTarget() : undefined;
   try {
@@ -505,6 +541,7 @@ async function browserScenario(executable, width, height, touch, target) {
     for (const [name, configuration] of Object.entries(viewports)) {
       if (!requested || requested === name) await browserScenario(...configuration, target);
     }
+    if (work && !requested) await concurrentProfiles(target);
   } finally {
     await owned?.stop();
   }
