@@ -101,6 +101,33 @@ jobs:
         env:
           TMPDIR: ${{ runner.temp }}
         run: python -B -W error tests/run_wp10a_mysql_safety.py --mysqld "$env:MYSQLD_PATH" --openssl "$env:OPENSSL_PATH" --node node
+      - name: Run dedicated recovery safety and restore executor suites
+        shell: pwsh
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          New-Item -ItemType Directory -Path test-results -Force | Out-Null
+          $failed = $false
+          foreach ($suite in @('recovery-safety', 'restore-executor')) {
+            $log = "test-results/$suite.log"
+            $cleanup = 'NOT_CONFIRMED'
+            "SUITE=$suite" | Set-Content -LiteralPath $log
+            python -B -W error tests/run_wp10a_mysql_safety.py --mysqld "$env:MYSQLD_PATH" --openssl "$env:OPENSSL_PATH" --node node --recovery-suite $suite |
+              ForEach-Object {
+                Write-Host $_
+                if ($_ -ceq 'DISPOSABLE_MYSQL_STOPPED_AND_REMOVED=PASS') {
+                  $cleanup = 'PASS'
+                }
+                if ($_ -cmatch '^(?:WP20_RECOVERY_SAFETY|WP22_RESTORE_EXECUTOR)=\d+ FAILURES=\d+ ERRORS=\d+ SKIPS=\d+$|^test_\w+ \((?:test_wp20_recovery|test_wp22_executor)\.\w+\.test_\w+\) \.\.\. (?:ok|FAIL|ERROR)$') {
+                  Add-Content -LiteralPath $log -Value $_
+                }
+              }
+            $code = $LASTEXITCODE
+            Add-Content -LiteralPath $log -Value "EXIT_CODE=$code", "CLEANUP=$cleanup"
+            if ($code -ne 0 -or $cleanup -ne 'PASS') { $failed = $true }
+          }
+          if ($failed) { exit 1 }
       - name: Upload diagnostics
         if: always()
         uses: actions/upload-artifact@v4

@@ -716,6 +716,26 @@ def run_suite(db, name, suite):
     return result.wasSuccessful() and not result.skipped
 
 
+def run_recovery_suite(db, name):
+    if name == "recovery-safety":
+        from test_wp20_recovery import RecoverySafetyTests
+
+        test_case = RecoverySafetyTests
+        label = "WP20_RECOVERY_SAFETY"
+    else:
+        from test_wp22_executor import RestoreExecutorTests
+
+        test_case = RestoreExecutorTests
+        label = "WP22_RESTORE_EXECUTOR"
+
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(test_case)
+    if not suite.countTestCases():
+        raise RuntimeError(f"No tests discovered for {name}.")
+    for test in suite:
+        test.db = db
+    return run_suite(db, label, suite)
+
+
 def run(db, *, full_browser=True):
     from test_work_ledger import seed_confirmed_assignments
     from test_wp1a_p1_mysql import AssignmentEvidenceTests, PrimaryResolutionTests
@@ -785,6 +805,8 @@ def main():
     parser.add_argument("--node", default="node")
     parser.add_argument("--browser-precheck-only", action="store_true",
                         help="Run the database suites with the browser safety precheck only.")
+    parser.add_argument("--recovery-suite", choices=("recovery-safety", "restore-executor"),
+                        help="Run one dedicated recovery suite on its own disposable MySQL instance.")
     args = parser.parse_args()
     load_migrations()  # Check the pinned 001 files before starting an instance.
     parent = Path(tempfile.gettempdir()).resolve(strict=True)
@@ -797,7 +819,10 @@ def main():
             db.start()
             environment = {name: value for name, value in os.environ.items() if not name.startswith("BL1_")}
             with patch.dict(os.environ, {**environment, **db.environment()}, clear=True):
-                ok = run(db, full_browser=not args.browser_precheck_only)
+                if args.recovery_suite:
+                    ok = run_recovery_suite(db, args.recovery_suite)
+                else:
+                    ok = run(db, full_browser=not args.browser_precheck_only)
         finally:
             db.close()
     finally:
