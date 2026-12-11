@@ -15,7 +15,8 @@ from pymysql import OperationalError
 from app import work_db
 from app.work_db import DatabaseUnavailable, TestDatabaseConfigurationError, WorkSettings
 from app.work_migrations import (
-    MIGRATIONS, MigrationError, apply_migrations, enter_maintenance, load_migrations, read_status,
+    ADOPTED_HISTORY, CONTROL_SHAPES, LEGACY_HISTORY, MIGRATIONS, MigrationError,
+    apply_migrations, enter_maintenance, load_migrations, read_status,
 )
 
 
@@ -91,11 +92,18 @@ class DatabaseGuardTests(unittest.TestCase):
         server_info = {"server_version": "8.4.13", "database_name": self.settings.database,
                        "server_uuid": UUID, "port": self.settings.port,
                        "account": self.settings.username + "@localhost"}
+        migrations = load_migrations()
+        controls = ("phase1_scope", "phase1_migration_state", "phase1_schema_versions", "phase1_migration_attempt")
+        shapes = {name: CONTROL_SHAPES[name] for name in controls}
+        for migration in migrations:
+            if migration.ddl:
+                shapes.update(migration.after)
+        innodb = {"table_type": "BASE TABLE", "engine": "InnoDB"}
+        schema_rows = [row for ddl in shapes.values() for row in (innodb, {"Create Table": ddl})]
         cursor.fetchone.side_effect = [{**server_info, **(server or {})},
                                        {"marker": marker if marker is not None else self.settings.marker},
-                                       {"table_type": "BASE TABLE", "engine": "InnoDB"}]
-        migrations = load_migrations()
-        cursor.fetchall.side_effect = [[dict(migrations[-1].identity, id=1, mode="open")],
+                                       innodb, *schema_rows]
+        cursor.fetchall.side_effect = [[dict(migrations[-1].identity, id=1, mode="open", updated_at=datetime(2026, 12, 3))],
                                        [applied(item) for item in migrations], []]
         return connection, cursor
 
@@ -120,12 +128,13 @@ class DatabaseGuardTests(unittest.TestCase):
         self.assertEqual(cursor.execute.call_count, 2)
         connection.commit.assert_not_called()
 
-    def test_destructive_fixture_can_run_after_live_identity_and_history_checks(self):
+    def test_destructive_fixture_can_run_after_live_identity_history_and_schema_checks(self):
         connection, cursor = self.session()
         with patch.object(work_db, "connect", return_value=connection) as connect:
             with work_db.synthetic_test_transaction(self.settings) as verified:
                 verified.execute("DELETE FROM synthetic_fixture")
         connect.assert_called_once_with(self.settings)
+        self.assertIn(("SHOW CREATE TABLE `service_records`",), [args.args for args in cursor.execute.call_args_list])
         self.assertEqual(cursor.execute.call_args_list[-1].args, ("DELETE FROM synthetic_fixture",))
         connection.commit.assert_called_once()
 
@@ -143,7 +152,7 @@ class MigrationDatabase:
         self.has_name = True
         self.attempt = None
         self.state = None
-        self.tables = {}
+        self.tables = {"phase1_scope": CONTROL_SHAPES["phase1_scope"]}
         self.inserted = []
         self.writes = []
         self.ddl = {}
@@ -157,23 +166,27 @@ class MigrationDatabase:
         self.rows = []
         if sql == self.fail_on:
             raise OperationalError(999, "private driver details")
-        if sql.startswith(("SELECT version, name,", "SELECT version, NULL AS name")):
+        if sql.startswith("SELECT IS_USED_LOCK"):
+            self.rows = [{"owns_migration_lock": 1}]
+        elif sql.startswith(("SELECT version, name,", "SELECT version, NULL AS name")):
             if self.history is None:
                 raise OperationalError(1146, "missing history")
             if not self.has_name and "NULL AS name" not in sql:
                 raise OperationalError(1054, "legacy columns")
             self.rows = [dict(row, name=row.get("name")) for row in self.history]
         elif sql.startswith("SELECT slot, version, name, checksum"):
+            if "phase1_migration_attempt" not in self.tables:
+                raise OperationalError(1146, "missing attempt table")
             self.rows = [dict(self.attempt, slot=1)] if self.attempt else []
         elif sql.startswith("SELECT id, version, name, checksum, mode"):
             if "phase1_migration_state" not in self.tables:
                 raise OperationalError(1146, "missing state")
             self.rows = [dict(self.state)] if self.state else []
         elif sql.startswith("CREATE TABLE phase1_migration_state"):
-            self.tables["phase1_migration_state"] = ()
+            self.tables["phase1_migration_state"] = CONTROL_SHAPES["phase1_migration_state"]
         elif sql.startswith("INSERT INTO phase1_migration_state"):
             self.writes.append(lambda: setattr(self, "state", dict(
-                zip(("version", "name", "checksum"), params), id=1, mode="maintenance")))
+                zip(("version", "name", "checksum"), params), id=1, mode="maintenance", updated_at=datetime(2026, 12, 3))))
         elif sql.startswith("UPDATE phase1_migration_state SET version"):
             self.writes.append(lambda: self.state.update(zip(("version", "name", "checksum"), params)))
         elif sql.startswith("UPDATE phase1_migration_state SET mode"):
@@ -182,17 +195,21 @@ class MigrationDatabase:
         elif sql.startswith("SELECT TABLE_TYPE"):
             if params[0] in self.tables:
                 self.rows = [{"table_type": "BASE TABLE", "engine": "InnoDB"}]
+        elif sql.startswith("SELECT 1 FROM"):
+            if sql.split()[3].strip(chr(96)) not in self.tables:
+                raise OperationalError(1146, "missing table")
         elif sql.startswith("SHOW CREATE TABLE"):
             self.rows = [{"Create Table": self.tables[sql.split()[-1].strip(chr(96))]}]
         elif sql.startswith("CREATE TABLE phase1_schema_versions"):
             self.history = []
-            self.tables["phase1_schema_versions"] = ()
+            self.tables["phase1_schema_versions"] = CONTROL_SHAPES["phase1_schema_versions"]
         elif sql.startswith("ALTER TABLE phase1_schema_versions"):
             self.has_name = True
+            self.tables["phase1_schema_versions"] = ADOPTED_HISTORY
             for row in self.history:
                 row["name"] = "001_work"
-        elif sql.startswith("CREATE TABLE IF NOT EXISTS phase1_migration_attempt"):
-            self.tables["phase1_migration_attempt"] = ()
+        elif sql.startswith("CREATE TABLE phase1_migration_attempt"):
+            self.tables["phase1_migration_attempt"] = CONTROL_SHAPES["phase1_migration_attempt"]
         elif sql.startswith("INSERT INTO phase1_migration_attempt"):
             self.writes.append(lambda: setattr(self, "attempt", dict(zip(("version", "name", "checksum"), params))))
         elif sql.startswith("DELETE FROM phase1_migration_attempt"):
@@ -278,6 +295,7 @@ class MigrationRunnerTests(unittest.TestCase):
         self.run_migrations()
         applied_time = self.db.history[0]["applied_at"]
         self.db.has_name = False
+        self.db.tables["phase1_schema_versions"] = LEGACY_HISTORY
         self.db.history[0].pop("name")
         del self.db.tables["phase1_migration_state"]
         self.db.state = None

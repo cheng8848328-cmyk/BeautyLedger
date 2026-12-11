@@ -69,6 +69,8 @@ class PrivateMySQL:
     def __init__(self, temp, mysqld, openssl, node):
         self.temp, self.mysqld, self.openssl, self.node = temp, mysqld, openssl, node
         self.data = temp / "data"
+        self.restore_directory = temp / "restore-state"
+        self.restore_directory.mkdir()
         self.cert, self.key, self.init = (temp / name for name in ("server.pem", "key.pem", "init.sql"))
         self.pid_file = temp / "mysql.pid"
         self.port = reserve_port()
@@ -188,6 +190,7 @@ class PrivateMySQL:
             BL1_TEST_MIGRATION_PASSWORD=self.db_passwords[OPERATOR],
             BL1_TEST_ACCOUNT_PASSWORDS=json.dumps(self.account_passwords), BL1_TEST_PYTHON=sys.executable,
             BL1_TEST_WEB_CERT=str(self.cert), BL1_TEST_WEB_KEY=str(self.key),
+            BL1_RESTORE_DIRECTORY=str(self.restore_directory),
             BL1_MFA_KEY=self.mfa_key, BL1_MFA_KEY_ID="synthetic",
         )
 
@@ -231,6 +234,7 @@ class PrivateMySQL:
             cursor.execute("INSERT INTO phase1_scope VALUES (1,%s)", (self.marker,))
         operator = work_db.WorkSettings.from_test_environ(migration=True)
         operator.require_synthetic_test()
+        work_db.migration_restore_begin(operator)
         fresh = work_db.migration_status(operator, directory=directory)
         if fresh.version != 0 or fresh.history_exists or fresh.mode != "uninitialized":
             raise RuntimeError("The reset did not leave a new verified synthetic schema.")
@@ -277,6 +281,7 @@ class PrivateMySQL:
             for table, grants in grants_by_table.items():
                 cursor.execute(f"GRANT {grants} ON {DATABASE}.{table} TO '{RUNTIME}'@'localhost'")
             cursor.execute(f"GRANT UPDATE (enabled) ON {DATABASE}.users TO '{RUNTIME}'@'localhost'")
+        work_db.migration_verify(operator, directory=directory)
         if seed:
             work_seed.seed(operator, self.account_passwords)
 
@@ -678,6 +683,11 @@ class MfaMigrationTests(unittest.TestCase):
         self.assertEqual((final.version, final.mode, final.pending), (3, "open", ()))
         self.assertEqual(final.applied[:2], previous.applied)
         self.assertEqual(work_db.migrate(operator, directory=v3).applied, final.applied)
+        with patch("app.work_db.load_migrations", return_value=load_migrations(v3)):
+            unavailable = work_db.WorkSettings.from_test_environ()
+            with self.assertRaises(work_db.DatabaseUnavailable):
+                work_db.verify_work_database(unavailable)
+        self.assertEqual(work_db.migration_verify(operator, directory=v3).mode, "open")
         with self.db.sql() as cursor:
             cursor.execute("SELECT mfa_generation FROM staff_sessions")
             self.assertEqual(cursor.fetchall(), [{"mfa_generation": None}, {"mfa_generation": None}])

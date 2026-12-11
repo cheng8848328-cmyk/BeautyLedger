@@ -1,5 +1,6 @@
 from calendar import monthrange
 from collections.abc import Callable
+from contextlib import asynccontextmanager
 import json
 import logging
 import os
@@ -13,12 +14,16 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, StringConstraints
+from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .config import MODE, Settings
 from .auth import COOKIE_NAME, TestAccount, TestSessions
-from .work_db import MODE as WORK_MODE, TEST_ENV, DatabaseUnavailable, WorkSettings, work_transaction
+from .work_db import (
+    MODE as WORK_MODE, TEST_ENV, DatabaseUnavailable, WorkSettings,
+    close_work_connections, verify_work_database, work_transaction,
+)
 
 APP_DIR = Path(__file__).resolve().parent
 TEST_RUN_HEADER = "x-beautyledger-test-run"
@@ -57,8 +62,20 @@ def create_app(settings: Settings | WorkSettings | None = None, *, browser_launc
 
     # Uvicorn's output handler also handles local HTTP diagnostics.
     logger = logging.getLogger("uvicorn.error").getChild("beautyledger.phase1")
+
+    @asynccontextmanager
+    async def work_lifespan(_application):
+        try:
+            await run_in_threadpool(verify_work_database, settings)
+        except DatabaseUnavailable:
+            logger.warning("Work database readiness is blocked. Check the verified recovery gate.")
+        try:
+            yield
+        finally:
+            await run_in_threadpool(close_work_connections, settings)
+
     app = FastAPI(title=f"BeautyLedger Phase 1 · {mode}", version="0.1.0",
-                  docs_url=None, redoc_url=None, openapi_url=None)
+                  docs_url=None, redoc_url=None, openapi_url=None, lifespan=work_lifespan if work else None)
     app.state.work_test_run = test_run
     hosts = ["127.0.0.1", "localhost"]
     if settings.environment == "test":
@@ -126,6 +143,11 @@ def create_app(settings: Settings | WorkSettings | None = None, *, browser_launc
     def index() -> FileResponse:
         return FileResponse(APP_DIR / "static" / "index.html", media_type="text/html")
 
+    @app.get("/api/live")
+    def liveness() -> dict:
+        return {"status": "alive"}
+
+    @app.get("/api/ready")
     @app.get("/api/health")
     def health(request: Request) -> dict:
         if work:

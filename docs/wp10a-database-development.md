@@ -60,9 +60,28 @@ TOTP 登录和 Owner 更换验证器共用同一账号状态。验证先锁定�
 - `001_work.sql` 保留原文件与业务定义，运行器固定校验它和 `001_work.schema.json` 各自的指纹。后续从 `002_<name>.sql` 连续追加，首次执行前以 LF 换行保存。已执行文件及其结构合同保留原字节和名称。
 - 普通 SQL 文件用单独一行 `-- statement` 分隔 DML。支持本库 InnoDB 单表 `INSERT INTO`、`UPDATE … SET`、`DELETE FROM`。语句可保留尾分号。数据改动与已执行记录同事务提交。
 - DDL 版本用单独一行 `-- statement` 分隔语句，每张目标表只允许一条 `CREATE TABLE … ENGINE=InnoDB` 或本库 InnoDB 的 `ALTER TABLE … ADD`。配对 `NNN_<name>.schema.json`，用 `before`、`after` 两个映射保存各表的完整 `SHOW CREATE TABLE` 定义。新建表的 `before` 值为 `null`。合同和 SQL 一并校验，比较时忽略会随插入变化的表级自增计数。
-- `python -B -m app.work_db status` 和 `dry-run` 只读迁移状态，输出环境、主机、端口、库名、版本、已应用、待应用、中断项和写入状态。无参数默认执行 `status`。
-- 已开放写入的合成库需先执行 `python -B -m app.work_db maintenance`，待进行中的事务排空后再执行 `apply`。迁移运行器串行执行。每次迁移完成后，历史和独立的最新成功记录一起提交。所有已应用的目标结构核验通过后才恢复写入。 [MySQL 8.4 行锁读取](https://dev.mysql.com/doc/refman/8.4/en/innodb-locking-reads.html)
-- 仅对已停写、可核验且只含旧 001 历史的合成库，允许显式使用 `maintenance --adopt-legacy`，再执行 `apply`。原应用时间保留。旧版本程序和直连维护脚本不参与新门闩，兼容性处理前应先停止这些写入端。
+- `python -B -m app.work_db status` 和 `dry-run` 只读迁移状态，输出环境、主机、端口、库名、版本、已应用、待应用、中断项和保存的写入门禁状态。它们不核验物理结构。无参数默认执行 `status`。
+- 已开放写入且有待执行迁移的库须先运行 `python -B -m app.work_db maintenance`。Operator 使用 `python -B -m app.work_db verify` 复验已迁移的恢复库。该命令排空已有事务，提交维护状态，核验历史、四张控制表和全部已应用业务表，再提交开放状态。它只写门禁，不应用迁移或修补结构。无待执行迁移时，`apply` 走相同的结构复验。结构不符或核验中断时，若能确认并更新门禁，则保持已提交的维护状态。无法确认隔离标记或门禁的库由 Runtime 拒绝访问。 [MySQL 8.4 行锁读取](https://dev.mysql.com/doc/refman/8.4/en/innodb-locking-reads.html)
+- 控制面由 `phase1_scope`、`phase1_schema_versions`、`phase1_migration_state` 和 `phase1_migration_attempt` 组成。完成受管理 DDL 的库须保留空的尝试表或合法的在途记录。Schema 验证在同一连接持有表级元数据读锁，覆盖比较至开放提交。迁移命名锁串行化 Operator 指令。迁移历史和最新成功记录仍在同一事务提交。 [MySQL 8.4 元数据锁](https://dev.mysql.com/doc/refman/8.4/en/metadata-locking.html)
+- Work 启动、合成浏览器预检以及新的 Runtime 连接均须核验实际结构。应用可复用已验证的连接。每次业务事务仍在同一连接检查数据库身份、共享门禁、完整迁移历史和门禁时点。新连接或门禁时点变化触发全量物理复验。门禁处于维护态的请求返回 503。
+- 仅对已停写、可核验且只含旧 001 历史的合成库，允许显式使用 `maintenance --adopt-legacy`，再执行 `apply`。原应用时间保留。采用中断需重新执行显式采用，再继续执行迁移。
+
+### 隔离恢复
+
+为每个目标库预置独立、绝对路径的 `BL1_RESTORE_DIRECTORY`。该路径位于 MySQL 数据目录和备份范围之外，由 Operator 系统身份写入，并向独立的 Runtime 系统身份只读开放。目录和父目录的访问控制应同时阻止 Runtime 替换文件或更改指向目标的路径。Operator 进程分别配置迁移和 Runtime 数据库凭据，以同一目标的 Runtime 权限完成核对。Runtime 进程只需要自己的数据库凭据。不同目标不要共用目录。
+
+1. 使用 `python -B -m app.work_restore_executor export <archive>` 生成绑定目标与冻结合同的数据备份。备份目录须由恢复服务控制。备份含真实业务及认证数据时，应采用部署方的访问控制、加密及保留策略。
+2. 核对恢复点，隔离其他写入端，以专用系统服务身份执行 `python -B -m app.work_restore_executor restore <archive>`。该命令持久化外部恢复世代及备份摘要，提交 MySQL 维护门禁排空已有事务，随后使用专用导入身份在单个 InnoDB 事务中替换受控表数据。导入期间保留外部门禁并强制写入 MAINTENANCE。成功返回的操作 ID 仍处于待核准状态。
+3. 检查恢复点、业务数据和权限证据。由核准人明确执行 `python -B -m app.work_db verify --restore-operation <id>`。该命令只允许当前已完成的导入，重新核对迁移历史、四张控制表、二十张业务表及实际授权。提交 OPEN 后才公布该世代的外部核准。
+4. 检查 `/api/ready` 再恢复流量。`/api/health` 保留数据库就绪语义。`/api/live` 仅报告服务进程存活。失败后仍保留外部门禁。换用同一受控路径重新执行完整恢复，再明确核准新操作。单独运行 `restore-begin` 不授予导入权限。
+
+导入服务单独读取 `BL1_RESTORE_MYSQL_USER` 和 `BL1_RESTORE_MYSQL_PASSWORD`，Runtime 和普通操作者不得读取这组凭据。导入账号在目标库具备 SELECT，只对受控恢复表具备 INSERT 和 DELETE。核准账号在目标库具备 SELECT，只对门禁的 `mode`、`updated_at` 具备列级 UPDATE。普通 DBA 使用只读权限。迁移服务所需的 DDL 与 DML 凭据同样须隔离在受控迁移服务。运行恢复命令与修改恢复世代文件的操作系统权限由部署方分别授予。Windows 需要管理员验证服务目录及父目录 ACL。POSIX 应配置相应的受限组和目录继承。
+
+这条路径只支持原目标及相同冻结合同的数据恢复。原始 MySQL SQL 导入、物理数据目录替换和从零恢复实例属于独立的基础设施应急操作。紧急访问期间必须在基础设施层隔离 Runtime，先建立或保留独立恢复门禁，完成数据导入与核对后再授权连接。具有无限制权限的基础设施管理员仍能直接还原数据库。应用无法识别一个未登记且外部证据未变的特权还原。外部世代目录不应随数据库快照回滚。
+
+Operator 验证使用专用会话。MySQL 的元数据锁及 InnoDB 行锁等待分别配置为 3 秒。验证在获取身份后有 25 秒总限时，阻塞时由同一 Operator 账号的独立会话终止验证连接，并在报告超时前确认目标会话消失。该账号仅终止自己的验证会话，无需全局管理权限。如果数据库通信故障导致无法确认终止，命令报告该状态，仍需观察持久门禁和外部核准后再启动 Runtime。 [MySQL KILL](https://dev.mysql.com/doc/refman/8.4/en/kill.html)
+
+Runtime 不应具备 DDL 权限。Operator 在迁移维护流程内执行 DDL。具有直接权限的 Operator 或 DBA 仍可在应用之外修改 Schema。应用持有元数据锁期间，影响已验证表定义的 DDL 需要等待。提交后的既有连接依赖已批准的维护流程，不持续扫描以检测绕过门禁的 DBA 变更。运维须把备份还原和直连 DDL 纳入同一隔离流程。
 
 ## 中断后的处理
 

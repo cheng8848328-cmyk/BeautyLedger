@@ -1,6 +1,7 @@
 """MySQL migrations with structural contracts, protected history and a write gate."""
 
 from dataclasses import dataclass
+from datetime import datetime
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -24,6 +25,59 @@ DML = tuple(re.compile(pattern, re.I) for pattern in (
 CREATE = re.compile(rf"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?{IDENTIFIER}\s*\(", re.I)
 ALTER = re.compile(rf"ALTER\s+TABLE\s+{IDENTIFIER}\s+ADD\b", re.I)
 INNODB = re.compile(r"\)\s*ENGINE\s*=\s*InnoDB\s*$", re.I)
+
+# These tables are provisioned by the environment or migration runner, not the SQL catalog.
+CONTROL_SHAPES = {
+    "phase1_scope": """CREATE TABLE `phase1_scope` (
+  `id` int NOT NULL,
+  `marker` char(32) NOT NULL,
+  PRIMARY KEY (`id`)
+) ENGINE=InnoDB""",
+    "phase1_schema_versions": """CREATE TABLE `phase1_schema_versions` (
+  `version` int NOT NULL,
+  `name` varchar(120) NOT NULL,
+  `checksum` char(64) NOT NULL,
+  `applied_at` datetime(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+  PRIMARY KEY (`version`)
+) ENGINE=InnoDB""",
+    "phase1_migration_state": """CREATE TABLE `phase1_migration_state` (
+  `id` tinyint NOT NULL,
+  `version` int NOT NULL,
+  `name` varchar(120) DEFAULT NULL,
+  `checksum` char(64) DEFAULT NULL,
+  `mode` enum('maintenance','open') NOT NULL,
+  `updated_at` datetime(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
+  PRIMARY KEY (`id`),
+  CONSTRAINT `phase1_migration_state_chk_1` CHECK ((`id` = 1))
+) ENGINE=InnoDB""",
+    "phase1_migration_attempt": """CREATE TABLE `phase1_migration_attempt` (
+  `slot` tinyint NOT NULL,
+  `version` int NOT NULL,
+  `name` varchar(120) NOT NULL,
+  `checksum` char(64) NOT NULL,
+  PRIMARY KEY (`slot`),
+  CONSTRAINT `phase1_migration_attempt_chk_1` CHECK ((`slot` = 1))
+) ENGINE=InnoDB""",
+}
+LEGACY_HISTORY = """CREATE TABLE `phase1_schema_versions` (
+  `version` int NOT NULL,
+  `checksum` char(64) NOT NULL,
+  `applied_at` datetime(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+  PRIMARY KEY (`version`)
+) ENGINE=InnoDB"""
+ADOPTED_HISTORY = """CREATE TABLE `phase1_schema_versions` (
+  `version` int NOT NULL,
+  `checksum` char(64) NOT NULL,
+  `applied_at` datetime(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+  `name` varchar(120) NOT NULL DEFAULT '001_work',
+  PRIMARY KEY (`version`)
+) ENGINE=InnoDB"""
+
+CREATE_ATTEMPT = """CREATE TABLE phase1_migration_attempt (
+    slot TINYINT PRIMARY KEY CHECK (slot=1), version INT NOT NULL,
+    name VARCHAR(120) NOT NULL, checksum CHAR(64) NOT NULL
+) ENGINE=InnoDB"""
+ADVANCE_GATE = "GREATEST(UTC_TIMESTAMP(6), TIMESTAMPADD(MICROSECOND, 1, updated_at))"
 
 
 class MigrationError(RuntimeError):
@@ -56,6 +110,7 @@ class MigrationStatus:
     interrupted: Migration | None
     history_exists: bool
     has_name: bool
+    attempt_exists: bool
     mode: str
 
     @property
@@ -170,24 +225,25 @@ def _attempt(cursor):
     except MySQLError as error:
         if error.args[0] != 1146:
             raise
-        return None
+        return None, False
     rows = cursor.fetchall()
     if not rows:
-        return None
+        return None, True
     if len(rows) != 1 or rows[0]["slot"] != 1:
         raise MigrationError("Invalid migration attempt metadata.")
-    return {key: rows[0][key] for key in ("version", "name", "checksum")}
+    return {key: rows[0][key] for key in ("version", "name", "checksum")}, True
 
 
 def _state(cursor, lock=""):
     try:
-        cursor.execute("SELECT id, version, name, checksum, mode FROM phase1_migration_state ORDER BY id" + lock)
+        cursor.execute("SELECT id, version, name, checksum, mode, updated_at FROM phase1_migration_state ORDER BY id" + lock)
     except MySQLError as error:
         if error.args[0] != 1146:
             raise
         return None
     rows = cursor.fetchall()
-    if len(rows) != 1 or rows[0]["id"] != 1 or rows[0]["mode"] not in {"open", "maintenance"}:
+    if (len(rows) != 1 or rows[0]["id"] != 1 or not isinstance(rows[0]["version"], int)
+            or not isinstance(rows[0]["updated_at"], datetime) or rows[0]["mode"] not in {"open", "maintenance"}):
         raise MigrationError(STATE_ERROR)
     return rows[0]
 
@@ -210,15 +266,15 @@ def read_status(cursor, migrations, *, state=None):
             raise MigrationError("Schema history contains an invalid version.")
         if not 1 <= version <= len(migrations):
             raise MigrationError(f"Unknown schema version {version}.")
-        expected = migrations[index]
-        if version != expected.version:
-            raise MigrationError(f"Migration history has a gap: expected {expected.name}, found version {version}.")
+        if version != index + 1:
+            raise MigrationError(f"Migration history has a gap or duplicate: expected version {index + 1}, found {version}.")
+        expected = migrations[version - 1]
         name = expected.name if version == 1 and not has_name else row["name"]
         if name != expected.name or row["checksum"] != expected.checksum or row["applied_at"] is None:
             raise MigrationError(f"Applied migration identity or checksum mismatch: {expected.name}.")
         applied.append({**row, "name": name})
     pending = migrations[len(applied):]
-    attempt = _attempt(cursor)
+    attempt, attempt_exists = _attempt(cursor)
     if attempt and (not pending or not pending[0].ddl or attempt != pending[0].identity):
         raise MigrationError("Interrupted migration identity does not match the next pending DDL.")
     if state:
@@ -226,6 +282,8 @@ def read_status(cursor, migrations, *, state=None):
         if (any(state[key] != value for key, value in expected.items())
                 or (state["mode"] != "maintenance" and (attempt or not has_name))):
             raise MigrationError(STATE_ERROR)
+        if applied and has_name and not attempt_exists:
+            raise MigrationError("Missing migration control table phase1_migration_attempt.")
         mode = state["mode"]
     elif not applied and not attempt:
         mode = "uninitialized"
@@ -233,7 +291,7 @@ def read_status(cursor, migrations, *, state=None):
         mode = "legacy"
     else:
         raise MigrationError(STATE_ERROR)
-    return MigrationStatus(tuple(applied), pending, pending[0] if attempt else None, exists, has_name, mode)
+    return MigrationStatus(tuple(applied), pending, pending[0] if attempt else None, exists, has_name, attempt_exists, mode)
 
 
 def lock_migrations(cursor, database):
@@ -241,6 +299,13 @@ def lock_migrations(cursor, database):
     cursor.execute("SELECT GET_LOCK(%s, 5) AS acquired", (database + "_phase11",))
     if cursor.fetchone()["acquired"] != 1:
         raise MigrationError("Another migration session holds the database lock.")
+
+
+def _require_migration_lock(cursor):
+    cursor.execute("""SELECT IS_USED_LOCK(CONCAT(DATABASE(), '_phase11')) = CONNECTION_ID()
+        AS owns_migration_lock""")
+    if cursor.fetchone()["owns_migration_lock"] != 1:
+        raise MigrationError("The migration connection does not hold the database lock.")
 
 
 def _prepare_history(cursor, status):
@@ -262,9 +327,13 @@ def _table(cursor, table):
     return cursor.fetchone()
 
 
-def _require_innodb(cursor, table, name):
-    if _table(cursor, table) != {"table_type": "BASE TABLE", "engine": "InnoDB"}:
+def _require_innodb(cursor, table, name, *, allow_missing=False):
+    actual = _table(cursor, table)
+    if actual is None and allow_missing:
+        return False
+    if actual != {"table_type": "BASE TABLE", "engine": "InnoDB"}:
         raise MigrationError(f"{name} requires a local InnoDB table: {table}.")
+    return True
 
 
 def _canonical(ddl, *, v1):
@@ -278,10 +347,17 @@ def _canonical(ddl, *, v1):
     return body + closing + options
 
 
-def _shape(cursor, table, *, v1):
-    if not _table(cursor, table):
+def _shape(cursor, table, *, v1, retain=False):
+    if retain:
+        # Keep shared metadata locks through the verification and publication commit.
+        try:
+            cursor.execute(f"SELECT 1 FROM \x60{table}\x60 LIMIT 0")
+        except MySQLError as error:
+            if error.args[0] == 1146:
+                return None
+            raise
+    if not _require_innodb(cursor, table, "DDL verification", allow_missing=True):
         return None
-    _require_innodb(cursor, table, "DDL verification")
     cursor.execute(f"SHOW CREATE TABLE \x60{table}\x60")
     definition = cursor.fetchone().get("Create Table")
     if not definition:
@@ -289,9 +365,9 @@ def _shape(cursor, table, *, v1):
     return _canonical(definition, v1=v1)
 
 
-def _require_shape(cursor, table, expected, migration):
+def _require_shape(cursor, table, expected, migration, *, retain=False):
     v1 = migration.version == 1
-    if _shape(cursor, table, v1=v1) != _canonical(expected, v1=v1):
+    if _shape(cursor, table, v1=v1, retain=retain) != _canonical(expected, v1=v1):
         raise MigrationError(f"{migration.name} schema contract mismatch for {table}. Manual verification required.")
 
 
@@ -301,10 +377,27 @@ def _verify_applied_schema(cursor, migrations):
         if migration.ddl:
             expected.update({table: (shape, migration) for table, shape in migration.after.items()})
     for table, (shape, migration) in expected.items():
-        _require_shape(cursor, table, shape, migration)
+        _require_shape(cursor, table, shape, migration, retain=True)
+
+
+def verify_control_schema(cursor, status, *, allow_legacy_history=False):
+    expected = {"phase1_scope": (CONTROL_SHAPES["phase1_scope"],)}
+    if status.mode not in {"uninitialized", "legacy"}:
+        expected["phase1_migration_state"] = (CONTROL_SHAPES["phase1_migration_state"],)
+    if status.history_exists:
+        history = (CONTROL_SHAPES["phase1_schema_versions"], ADOPTED_HISTORY)
+        if not status.has_name and allow_legacy_history:
+            history = (LEGACY_HISTORY,)
+        expected["phase1_schema_versions"] = history
+    if status.attempt_exists or (status.version and not allow_legacy_history):
+        expected["phase1_migration_attempt"] = (CONTROL_SHAPES["phase1_migration_attempt"],)
+    for table, definitions in expected.items():
+        if _shape(cursor, table, v1=True, retain=True) not in definitions:
+            raise MigrationError(f"Migration control schema contract mismatch for {table}. Manual verification required.")
 
 
 def _install_state(connection, cursor, migrations, status, *, adopt_legacy):
+    verify_control_schema(cursor, status, allow_legacy_history=True)
     if status.mode == "legacy":
         if not adopt_legacy:
             raise MigrationError("Legacy migration history requires explicit offline maintenance adoption.")
@@ -324,19 +417,41 @@ def _install_state(connection, cursor, migrations, status, *, adopt_legacy):
     connection.commit()
 
 
+def _close_gate(connection, cursor, state):
+    _require_innodb(cursor, "phase1_migration_state", "Migration state")
+    if state["mode"] == "open":
+        cursor.execute(f"""UPDATE phase1_migration_state SET mode='maintenance', updated_at={ADVANCE_GATE}
+            WHERE id=1 AND mode='open'""")
+        if cursor.rowcount != 1:
+            raise MigrationError(STATE_ERROR)
+    connection.commit()
+
+
 def enter_maintenance(connection, cursor, migrations, *, adopt_legacy=False):
+    _require_migration_lock(cursor)
     state = _state(cursor, " FOR UPDATE")
-    status = read_status(cursor, migrations, state=state)
+    if state:
+        _close_gate(connection, cursor, state)
+    status = read_status(cursor, migrations)
     if not state:
         _install_state(connection, cursor, migrations, status, adopt_legacy=adopt_legacy)
-    else:
-        _require_innodb(cursor, "phase1_migration_state", "Migration state")
-        cursor.execute("UPDATE phase1_migration_state SET mode='maintenance' WHERE id=1")
+        status = read_status(cursor, migrations)
+    if adopt_legacy and status.version == 1 and not status.has_name:
+        verify_control_schema(cursor, status, allow_legacy_history=True)
+        _verify_applied_schema(cursor, migrations[:1])
+        if not status.attempt_exists:
+            cursor.execute(CREATE_ATTEMPT)
+        _prepare_history(cursor, status)
         connection.commit()
-    return read_status(cursor, migrations)
+        status = read_status(cursor, migrations)
+    return status
 
 
 def _apply_ddl(connection, cursor, migration, interrupted):
+    _require_migration_lock(cursor)
+    state = _state(cursor)
+    if not state or state["mode"] != "maintenance":
+        raise MigrationError("DDL requires committed migration maintenance.")
     v1 = migration.version == 1
     remaining = []
     for index, table in enumerate(migration.tables):
@@ -346,10 +461,10 @@ def _apply_ddl(connection, cursor, migration, interrupted):
         elif not interrupted or remaining or actual != _canonical(migration.after[table], v1=v1):
             raise MigrationError(f"{migration.name} schema contract mismatch for {table}. Manual verification required.")
     if not interrupted:
-        cursor.execute("""CREATE TABLE IF NOT EXISTS phase1_migration_attempt (
-            slot TINYINT PRIMARY KEY CHECK (slot=1), version INT NOT NULL,
-            name VARCHAR(120) NOT NULL, checksum CHAR(64) NOT NULL
-        ) ENGINE=InnoDB""")
+        if not _table(cursor, "phase1_migration_attempt"):
+            if migration.version != 1:
+                raise MigrationError("Missing migration control table phase1_migration_attempt.")
+            cursor.execute(CREATE_ATTEMPT)
         _require_innodb(cursor, "phase1_migration_attempt", migration.name)
         cursor.execute("""INSERT INTO phase1_migration_attempt(slot, version, name, checksum)
             VALUES (1, %s, %s, %s)""", (migration.version, migration.name, migration.checksum))
@@ -363,17 +478,26 @@ def _apply_ddl(connection, cursor, migration, interrupted):
 
 
 def apply_migrations(connection, cursor, migrations):
+    _require_migration_lock(cursor)
+    state = _state(cursor, " FOR UPDATE")
+    if state and state["mode"] == "open" and state["version"] < migrations[-1].version:
+        try:
+            previous = read_status(cursor, migrations, state=state)
+        except (MigrationError, MySQLError):
+            _close_gate(connection, cursor, state)
+            raise
+        if previous.pending:
+            raise MigrationError("Enter maintenance and drain writers before applying pending migrations.")
+    if state:
+        _close_gate(connection, cursor, state)
     status = read_status(cursor, migrations)
-    if status.mode in {"uninitialized", "legacy"}:
+    if not state:
         _install_state(connection, cursor, migrations, status, adopt_legacy=False)
         status = read_status(cursor, migrations)
-    if status.mode == "open":
-        if status.pending:
-            raise MigrationError("Enter maintenance and drain writers before applying pending migrations.")
-        return status
-    _require_innodb(cursor, "phase1_migration_state", "Migration state")
-    _prepare_history(cursor, status)
-    connection.commit()
+    if status.pending:
+        verify_control_schema(cursor, status, allow_legacy_history=not status.applied)
+        _prepare_history(cursor, status)
+        connection.commit()
     for migration in status.pending:
         try:
             if migration.ddl:
@@ -400,12 +524,33 @@ def apply_migrations(connection, cursor, migrations):
         except MigrationError:
             connection.rollback()
             raise
-    status = read_status(cursor, migrations)
+    return _publish_verified_open(connection, cursor, migrations)
+
+
+def verify_migrations(connection, cursor, migrations, *, checkpoint=None):
+    _require_migration_lock(cursor)
+    state = _state(cursor, " FOR UPDATE")
+    if not state:
+        raise MigrationError("Recovery verification requires an existing migration gate.")
+    _close_gate(connection, cursor, state)
+    return _publish_verified_open(connection, cursor, migrations, checkpoint=checkpoint)
+
+
+def _publish_verified_open(connection, cursor, migrations, *, checkpoint=None):
+    gate = _state(cursor)
+    status = read_status(cursor, migrations, state=gate)
     if status.pending or status.interrupted or status.mode != "maintenance":
         raise MigrationError(STATE_ERROR)
+    verify_control_schema(cursor, status)
     _verify_applied_schema(cursor, migrations)
-    cursor.execute("UPDATE phase1_migration_state SET mode='open' WHERE id=1 AND mode='maintenance'")
+    if checkpoint:
+        checkpoint()
+    cursor.execute(f"""UPDATE phase1_migration_state SET mode='open', updated_at={ADVANCE_GATE}
+        WHERE id=1 AND mode='maintenance' AND version=%s AND name=%s AND checksum=%s AND updated_at=%s""",
+                   (gate["version"], gate["name"], gate["checksum"], gate["updated_at"]))
     if cursor.rowcount != 1:
         raise MigrationError(STATE_ERROR)
+    if checkpoint:
+        checkpoint()
     connection.commit()
     return read_status(cursor, migrations)
