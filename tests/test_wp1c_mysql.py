@@ -2,10 +2,13 @@
 
 import asyncio
 from base64 import b32decode
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from hashlib import sha256
 import json
 from queue import SimpleQueue
+import sys
 from threading import Barrier, Event
 from time import monotonic, sleep
 import unittest
@@ -15,11 +18,12 @@ from uuid import uuid4
 import httpx
 import pymysql
 
-from app import work_db, work_ledger, work_seed
+from app import work_db, work_ledger, work_migrations, work_seed
+from app.main import TEST_RUN_HEADER, create_app
 from app.work_auth import Actor
 from app.work_db import DatabaseUnavailable, synthetic_test_transaction
 from app.work_migrations import MIGRATIONS, MigrationError, load_migrations
-from test_work_ledger import BASE, DAY, OTHER, STORE
+from test_work_ledger import BASE, DAY, OTHER, STORE, seed_confirmed_assignments
 from test_wp1a_mysql import AssignmentFixture, REASON, access_path, membership_change
 from test_wp1b_mfa_p1_mysql import reject_mysql_write
 
@@ -1080,3 +1084,635 @@ class EmploymentTransferMigrationTests(unittest.TestCase):
         with self.assertRaisesRegex(MigrationError, "identity or checksum mismatch"):
             work_db.migration_status(self.operator, directory=altered)
         self.assertEqual(work_db.migration_status(self.operator).version, 4)
+
+    def open_recovery_baseline(self):
+        status = work_db.migration_status(self.operator)
+        self.assertEqual((status.version, status.mode, status.pending, status.interrupted),
+                         (4, "open", (), None))
+        return status
+
+    def table_definition(self, table):
+        exists = self.rows("""SELECT 1 FROM information_schema.tables
+            WHERE table_schema=DATABASE() AND table_name=%s""", (table,))
+        if not exists:
+            return None
+        return self.rows(f"SHOW CREATE TABLE `{table}`")[0]["Create Table"]
+
+    def assert_runtime_blocked_by_maintenance(self):
+        before = self.rows("SELECT COUNT(*) AS count FROM login_limits")
+        runtime = work_db.WorkSettings.from_test_environ()
+        with self.assertRaises(DatabaseUnavailable) as denied:
+            with work_db.work_transaction(runtime):
+                self.fail("Runtime entered the business write transaction during recovery")
+        self.assertIsInstance(denied.exception.__cause__, MigrationError)
+        self.assertIn("Database writes are blocked", str(denied.exception.__cause__))
+        self.assertEqual(self.rows("SELECT COUNT(*) AS count FROM login_limits"), before)
+
+    def assert_recovery_refusal(self, case, table, before, physical, error):
+        status = work_db.migration_status(self.operator)
+        self.assertEqual(status.mode, "maintenance")
+        self.assertEqual(status.applied, before.applied)
+        self.assertEqual((status.pending, status.interrupted), ((), None))
+        self.assertEqual(self.table_definition(table), physical)
+        self.assert_runtime_blocked_by_maintenance()
+        expected = next(item.after[table] for item in reversed(load_migrations())
+                        if item.ddl and table in item.after)
+        print("MIG01_REFUSAL=" + json.dumps({
+            "case": case, "table": table, "expected_schema": expected, "actual_schema": physical,
+            "reason": str(error), "gate": status.mode, "business_write_possible": False,
+            "migration_history_preserved": True,
+        }, ensure_ascii=True), flush=True)
+
+    def assert_open_schema_drift_is_rejected(self, case, table, statement):
+        self.db.reset()
+        before = self.open_recovery_baseline()
+        with self.db.sql() as cursor:
+            cursor.execute(statement)
+        physical = self.table_definition(table)
+        with self.assertRaisesRegex(MigrationError, f"schema contract mismatch for {table}") as denied:
+            work_db.migrate(self.operator)
+        self.assert_recovery_refusal(case, table, before, physical, denied.exception)
+
+    def test_mig01_valid_fast_path_closes_gate_until_schema_is_verified(self):
+        self.db.reset()
+        before = self.open_recovery_baseline()
+        verify = work_migrations._verify_applied_schema
+
+        def check_closed_gate(cursor, migrations):
+            self.assertEqual(work_db.migration_status(self.operator).mode, "maintenance")
+            self.assert_runtime_blocked_by_maintenance()
+            return verify(cursor, migrations)
+
+        with patch.object(work_migrations, "_verify_applied_schema", side_effect=check_closed_gate) as check:
+            result = work_db.migrate(self.operator)
+        check.assert_called_once()
+        self.assertEqual((result.mode, result.applied), ("open", before.applied))
+        runtime = work_db.WorkSettings.from_test_environ()
+        with work_db.work_transaction(runtime) as cursor:
+            cursor.execute("SELECT 1 AS allowed")
+            self.assertEqual(cursor.fetchone(), {"allowed": 1})
+        print("MIG01_VALID_FAST_PATH=PASS maintenance_during_verification=true gate_after=open", flush=True)
+
+    def test_mig01_missing_table_keeps_gate_closed(self):
+        self.assert_open_schema_drift_is_rejected(
+            "missing_table", "record_requests", "DROP TABLE record_requests")
+
+    def test_mig01_missing_column_keeps_gate_closed(self):
+        self.assert_open_schema_drift_is_rejected(
+            "missing_column", "record_audit_logs", "ALTER TABLE record_audit_logs DROP COLUMN reason")
+
+    def test_mig01_column_definition_drift_keeps_gate_closed(self):
+        self.assert_open_schema_drift_is_rejected(
+            "column_definition", "record_audit_logs",
+            "ALTER TABLE record_audit_logs MODIFY COLUMN reason VARCHAR(241) NULL DEFAULT 'synthetic-default'")
+
+    def test_mig01_missing_index_or_constraint_keeps_gate_closed(self):
+        changes = (
+            ("missing_index", "ALTER TABLE service_records DROP INDEX review_queue"),
+            ("missing_constraint", "ALTER TABLE service_records DROP CHECK service_records_chk_3"),
+        )
+        for case, statement in changes:
+            with self.subTest(case=case):
+                self.assert_open_schema_drift_is_rejected(case, "service_records", statement)
+
+    def test_mig01_restore_with_an_earlier_table_and_current_history_stays_closed(self):
+        self.db.reset(seed=True)
+        before = self.open_recovery_baseline()
+        with self.db.sql() as cursor:
+            cursor.execute("""INSERT INTO service_records
+                (id,store_id,membership_id,employee_id,business_date,service_id,service_name,
+                original_price_cents,amount_cents,status,created_by,updated_by)
+                SELECT %s,m.store_id,m.id,u.employee_id,%s,'care-60','Synthetic recovery fixture',
+                    6000,5900,'draft',u.id,u.id
+                FROM users u JOIN store_memberships m ON m.user_id=u.id
+                WHERE u.username='demo-jc-01' AND m.store_id=%s""", (uuid4().hex, DAY, STORE))
+            self.assertEqual(cursor.rowcount, 1)
+        record = self.rows("SELECT * FROM service_records")[0]
+        self.assertIsNone(record.pop("assignment_id"))
+        # Simulate a table restored from the preceding version with the current
+        # migration and gate records intact.
+        with self.db.sql() as cursor:
+            cursor.execute("""ALTER TABLE service_records DROP FOREIGN KEY record_employment_assignment,
+                DROP INDEX record_employment_assignment, DROP COLUMN assignment_id""")
+        physical = self.table_definition("service_records")
+        earlier = load_migrations()[-1].before["service_records"]
+        self.assertEqual(physical, earlier)
+
+        runtime = work_db.WorkSettings.from_test_environ()
+        with self.assertRaisesRegex(DatabaseUnavailable, "schema contract mismatch for service_records") as startup:
+            work_db.verify_test_database(runtime)
+        app = create_app(runtime)
+        headers = {"Origin": runtime.origin, TEST_RUN_HEADER: app.state.work_test_run}
+
+        async def check_runtime_endpoints():
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=runtime.origin,
+                                         headers=headers) as client:
+                health = await client.get("/api/health")
+                login = await client.post("/api/auth/login", json={
+                    "username": "demo-jc-01", "password": self.db.account_passwords["demo-jc-01"],
+                })
+            return health, login
+
+        health, login = asyncio.run(check_runtime_endpoints())
+        for response in (health, login):
+            self.assertEqual(response.status_code, 503)
+            self.assertEqual(response.json()["error"]["code"], "DATABASE_UNAVAILABLE")
+        self.assertFalse(self.rows("SELECT 1 FROM staff_sessions"))
+        self.assertFalse(self.rows("SELECT 1 FROM login_limits"))
+        self.assertEqual(self.open_recovery_baseline().applied, before.applied)
+        print("MIG01_RUNTIME_REFUSAL=" + json.dumps({
+            "case": "restored_table_runtime", "table": "service_records",
+            "expected_schema": load_migrations()[-1].after["service_records"], "actual_schema": physical,
+            "reason": str(startup.exception), "stored_gate": "open", "health_status": health.status_code,
+            "write_status": login.status_code, "business_write_possible": False,
+        }, ensure_ascii=True), flush=True)
+
+        with self.assertRaisesRegex(MigrationError, "schema contract mismatch for service_records") as denied:
+            work_db.migrate(self.operator)
+        self.assert_recovery_refusal("restored_table", "service_records", before, physical, denied.exception)
+        self.assertEqual(self.rows("SELECT * FROM service_records"), [record])
+
+    def test_mig01_repeated_fast_path_only_updates_the_write_gate(self):
+        self.db.reset(seed=True)
+        before = self.open_recovery_baseline()
+        mutations = []
+        execute = pymysql.cursors.DictCursor.execute
+
+        def trace(cursor, statement, params=None):
+            keyword = statement.lstrip().split(maxsplit=1)[0].upper()
+            if keyword in {"CREATE", "ALTER", "DROP", "TRUNCATE", "RENAME", "INSERT", "UPDATE", "DELETE", "REPLACE"}:
+                mutations.append(statement.split(", updated_at=", 1)[0].split(" WHERE ", 1)[0])
+            return execute(cursor, statement, params)
+
+        with patch.object(pymysql.cursors.DictCursor, "execute", trace):
+            for _ in range(2):
+                result = work_db.migrate(self.operator)
+                self.assertEqual((result.mode, result.applied), ("open", before.applied))
+        self.assertEqual(mutations, [
+            "UPDATE phase1_migration_state SET mode='maintenance'",
+            "UPDATE phase1_migration_state SET mode='open'",
+        ] * 2)
+        print("MIG01_IDEMPOTENCY=PASS runs=2 ddl=0 business_writes=0 history_writes=0", flush=True)
+
+    def test_mig01_concurrent_recovery_waits_and_rejects_the_same_drift(self):
+        self.db.reset()
+        before = self.open_recovery_baseline()
+        table = "record_audit_logs"
+        with self.db.sql() as cursor:
+            cursor.execute("ALTER TABLE record_audit_logs DROP COLUMN reason")
+        physical = self.table_definition(table)
+        started, release = Event(), Event()
+        verifiers = []
+        verify = work_migrations._verify_applied_schema
+
+        def pause_first_verification(cursor, migrations):
+            verifiers.append(cursor.connection.thread_id())
+            if len(verifiers) == 1:
+                started.set()
+                if not release.wait(8):
+                    raise AssertionError("Test did not release the first schema verifier")
+            return verify(cursor, migrations)
+
+        with patch.object(work_migrations, "_verify_applied_schema", side_effect=pause_first_verification), \
+                ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(work_db.migrate, self.operator)
+            try:
+                self.assertTrue(started.wait(4))
+                second = pool.submit(work_db.migrate, self.operator)
+                deadline = monotonic() + 3
+                while not self.rows("""SELECT 1 FROM performance_schema.metadata_locks
+                    WHERE OBJECT_TYPE='USER LEVEL LOCK' AND OBJECT_NAME=%s AND LOCK_STATUS='PENDING'""",
+                                    (self.operator.database + "_phase11",)):
+                    self.assertLess(monotonic(), deadline, "Second connection did not wait on the MySQL migration lock")
+                    sleep(0.02)
+                self.assertEqual(work_db.migration_status(self.operator).mode, "maintenance")
+                self.assert_runtime_blocked_by_maintenance()
+            finally:
+                release.set()
+            for case, verifier in (("concurrent_first", first), ("concurrent_second", second)):
+                with self.assertRaisesRegex(MigrationError, f"schema contract mismatch for {table}") as denied:
+                    verifier.result(timeout=6)
+                self.assert_recovery_refusal(case, table, before, physical, denied.exception)
+        self.assertEqual(len(set(verifiers)), 2)
+        print("MIG01_CONCURRENCY=PASS connections=2 named_lock_wait=true gate_after=maintenance", flush=True)
+
+    def test_mig01_verifier_disconnect_leaves_durable_maintenance(self):
+        self.db.reset()
+        before = self.open_recovery_baseline()
+        physical = self.table_definition("roles")
+        verify = work_migrations._verify_applied_schema
+
+        def disconnect(cursor, migrations):
+            with self.db.sql() as admin:
+                admin.execute("KILL CONNECTION %s", (cursor.connection.thread_id(),))
+            return verify(cursor, migrations)
+
+        with patch.object(work_migrations, "_verify_applied_schema", side_effect=disconnect):
+            with self.assertRaisesRegex(DatabaseUnavailable, "Migration database access failed") as denied:
+                work_db.migrate(self.operator)
+        self.assert_recovery_refusal("verifier_disconnect", "roles", before, physical, denied.exception)
+        result = work_db.migrate(self.operator)
+        self.assertEqual((result.mode, result.applied), ("open", before.applied))
+        print("MIG01_DISCONNECT=PASS gate_during_failure=maintenance verified_retry=open", flush=True)
+
+
+    def recovery_http(self, runtime, payload, *, cookies=None):
+        app = create_app(runtime)
+        credentials = {"username": "demo-jc-01", "password": self.db.account_passwords["demo-jc-01"]}
+
+        async def exercise():
+            headers = {"Origin": runtime.origin, TEST_RUN_HEADER: app.state.work_test_run}
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=runtime.origin,
+                                         headers=headers, cookies=cookies) as client:
+                health = await client.get("/api/health")
+                if cookies is not None:
+                    record = await client.post(BASE, json=payload)
+                    client.cookies.clear()
+                    login = await client.post("/api/auth/login", json=credentials)
+                else:
+                    login = await client.post("/api/auth/login", json=credentials)
+                    record = await client.post(BASE, json=payload) if login.status_code == 200 else None
+                evidence = {}
+                for name, response in (("health", health), ("login", login), ("record", record)):
+                    if response is not None:
+                        evidence[name] = {"status": response.status_code, "path": response.request.url.path,
+                                          "request_id": response.headers["X-Request-ID"],
+                                          "code": response.json().get("error", {}).get("code"),
+                                          "set_cookie": "set-cookie" in response.headers}
+                return evidence, dict(client.cookies)
+
+        return asyncio.run(exercise())
+
+    def open_recovery_fixture(self):
+        self.db.reset(seed=True)
+        with self.db.sql() as cursor:
+            seed_confirmed_assignments(cursor)
+        runtime = work_db.WorkSettings.from_test_environ()
+        self.addCleanup(work_db.close_work_connections, runtime)
+        assignment, = self.rows("""SELECT a.assignment_id FROM employment_assignments a
+            JOIN users u ON u.id=a.user_id WHERE u.username='demo-jc-01' AND a.effective_to IS NULL""")
+        payload = {"request_key": uuid4().hex, "expected_assignment_id": str(assignment["assignment_id"]),
+                   "business_date": DAY, "service_id": "care-60", "amount_cents": 5999}
+        http, cookies = self.recovery_http(runtime, payload)
+        self.assertEqual([item["status"] for item in http.values()], [200, 200, 200])
+        self.assertTrue(http["login"]["set_cookie"])
+        self.assertTrue(cookies)
+        return runtime, {**payload, "request_key": uuid4().hex}, cookies
+
+    def recovery_state(self):
+        business = ("service_records", "record_requests", "record_audit_logs", "staff_sessions", "login_limits",
+                    "employment_assignments", "store_memberships", "mfa_challenges")
+        fingerprints = {}
+        for table in (*work_migrations.CONTROL_SHAPES, *business):
+            shape = self.table_definition(table)
+            if shape is None:
+                fingerprints[table] = None
+                continue
+            rows = self.rows(f"SELECT * FROM \x60{table}\x60")
+            if table == "phase1_migration_state":
+                # Mode and epoch are the only intentional writes when verification refuses a schema.
+                rows = [{key: value for key, value in row.items() if key not in {"mode", "updated_at"}} for row in rows]
+            payload = sorted(json.dumps(row, default=str, sort_keys=True) for row in rows)
+            fingerprints[table] = {"rows": len(rows), "rows_sha256": sha256("\n".join(payload).encode()).hexdigest(),
+                                   "definition_sha256": sha256(shape.encode()).hexdigest()}
+        gate, = self.rows("SELECT mode,updated_at FROM phase1_migration_state WHERE id=1")
+        return gate, fingerprints
+
+    def assert_recovery_http_blocked(self, runtime, payload, cookies):
+        http, _ = self.recovery_http(runtime, payload, cookies=cookies)
+        self.assertEqual(set(http), {"health", "login", "record"})
+        for observation in http.values():
+            self.assertEqual((observation["status"], observation["code"], observation["set_cookie"]),
+                             (503, "DATABASE_UNAVAILABLE", False))
+        return http
+
+    def assert_control_fixture_refused(self, case, table, statements):
+        runtime, payload, cookies = self.open_recovery_fixture()
+        work_db.close_work_connections(runtime)
+        history = self.rows("SELECT * FROM phase1_schema_versions ORDER BY version")
+        expected = self.table_definition(table)
+        with self.db.sql() as cursor:
+            for statement in statements:
+                cursor.execute(statement)
+        actual = self.table_definition(table)
+        self.assertNotEqual(actual, expected)
+        before_gate, before = self.recovery_state()
+        self.assertEqual(before_gate["mode"], "open")
+
+        # Model a process started after an isolated restore. Its existing session cookie
+        # does not attest the replacement database or bypass the startup gate.
+        restored = work_db.WorkSettings.from_test_environ()
+        self.addCleanup(work_db.close_work_connections, restored)
+        with self.assertRaises(DatabaseUnavailable):
+            work_db.verify_work_database(restored)
+        http_open = self.assert_recovery_http_blocked(restored, payload, cookies)
+        with self.assertRaises((DatabaseUnavailable, MigrationError)) as refused:
+            work_db.migration_verify(self.operator)
+        after_gate, after = self.recovery_state()
+        self.assertEqual(after_gate["mode"], "maintenance")
+        self.assertGreater(after_gate["updated_at"], before_gate["updated_at"])
+        http_closed = self.assert_recovery_http_blocked(restored, payload, cookies)
+        self.assertEqual(self.table_definition(table), actual)
+        self.assertEqual(self.rows("SELECT * FROM phase1_schema_versions ORDER BY version"), history)
+        self.assertEqual(self.recovery_state()[1], after)
+        self.assertEqual(after, before)
+        print("MIG01_CT_REFUSAL=" + json.dumps({
+            "case": case, "table": table, "expected": expected, "actual": actual, "operator": str(refused.exception),
+            "gate_before": before_gate, "gate_after": after_gate, "http_open_snapshot": http_open,
+            "http_maintenance": http_closed, "fingerprints_before": before, "fingerprints_after": after,
+        }, default=str), flush=True)
+
+    def test_mig01_ct01_missing_attempt_never_means_ready(self):
+        self.assert_control_fixture_refused("CT-01", "phase1_migration_attempt", ("DROP TABLE phase1_migration_attempt",))
+
+    def test_mig01_ct02_attempt_recreated_without_required_column(self):
+        self.assert_control_fixture_refused("CT-02", "phase1_migration_attempt", (
+            "DROP TABLE phase1_migration_attempt",
+            """CREATE TABLE phase1_migration_attempt (
+                slot TINYINT PRIMARY KEY CHECK(slot=1), version INT NOT NULL, name VARCHAR(120) NOT NULL
+            ) ENGINE=InnoDB""",
+        ))
+
+    def test_mig01_ct03_attempt_definition_drift(self):
+        table = "phase1_migration_attempt"
+        for label, statement in (
+            ("type", f"ALTER TABLE {table} MODIFY slot SMALLINT NOT NULL"),
+            ("nullability", f"ALTER TABLE {table} MODIFY name VARCHAR(120) NULL"),
+            ("primary_unique_index", f"ALTER TABLE {table} DROP PRIMARY KEY"),
+            ("unexpected_index", f"ALTER TABLE {table} ADD KEY unexpected_name (name)"),
+        ):
+            with self.subTest(attribute=label):
+                self.assert_control_fixture_refused(f"CT-03/{label}", table, (statement,))
+
+    def test_mig01_ct04_controls_with_unchanged_history_rows(self):
+        for table, alteration in (
+            ("phase1_scope", "DROP PRIMARY KEY"),
+            ("phase1_schema_versions", "DROP PRIMARY KEY"),
+            ("phase1_migration_state", "DROP CHECK phase1_migration_state_chk_1"),
+        ):
+            with self.subTest(table=table):
+                self.assert_control_fixture_refused("CT-04/CT-05", table, (f"ALTER TABLE {table} {alteration}",))
+
+    def test_mig01_control_inaccessible_on_runtime_connection(self):
+        runtime, payload, cookies = self.open_recovery_fixture()
+        work_db.close_work_connections(runtime)
+        before_gate, before = self.recovery_state()
+        # Test-only removal of the database-level SELECT, preserving access to the other control tables.
+        account = f"'{runtime.username}'@'localhost'"
+        with self.db.sql() as cursor:
+            cursor.execute(f"REVOKE SELECT ON {runtime.database}.* FROM {account}")
+            for table in ("phase1_scope", "phase1_migration_state", "phase1_schema_versions"):
+                cursor.execute(f"GRANT SELECT ON {runtime.database}.{table} TO {account}")
+        with self.assertRaises(DatabaseUnavailable) as denied:
+            work_db.verify_work_database(runtime)
+        self.assertEqual(denied.exception.__cause__.args[0], 1142)
+        http = self.assert_recovery_http_blocked(runtime, payload, cookies)
+        after_gate, after = self.recovery_state()
+        self.assertEqual((after_gate, after), (before_gate, before))
+        print("MIG01_CT_INACCESSIBLE=" + json.dumps({
+            "mysql_error": 1142, "gate": after_gate, "http": http, "fingerprints": after,
+        }, default=str), flush=True)
+
+    def test_mig01_ct06_business_drift_with_correct_control_plane(self):
+        self.assert_control_fixture_refused("CT-06", "service_records",
+                                            ("ALTER TABLE service_records DROP INDEX review_queue",))
+
+    def test_mig01_ct07_correct_database_and_committed_epoch(self):
+        runtime, _, _ = self.open_recovery_fixture()
+        before, fingerprints = self.recovery_state()
+        with work_db.work_transaction(runtime) as cursor:
+            first_connection = cursor.connection.thread_id()
+        result = work_db.migration_verify(self.operator)
+        after, after_fingerprints = self.recovery_state()
+        self.assertEqual((result.mode, result.version, after_fingerprints), ("open", 4, fingerprints))
+        self.assertGreater(after["updated_at"], before["updated_at"])
+        execute = pymysql.cursors.DictCursor.execute
+        compared = []
+
+        def count(cursor, statement, params=None):
+            if statement.startswith("SHOW CREATE TABLE"):
+                compared.append(statement)
+            return execute(cursor, statement, params)
+
+        with patch.object(pymysql.cursors.DictCursor, "execute", count):
+            with work_db.work_transaction(runtime) as cursor:
+                self.assertEqual(cursor.connection.thread_id(), first_connection)
+            self.assertEqual(len(compared), 24)
+            with work_db.work_transaction(runtime) as cursor:
+                self.assertEqual(cursor.connection.thread_id(), first_connection)
+            self.assertEqual(len(compared), 24)
+        print("MIG01_CT07_EPOCH=PASS same_connection=true full_recheck_tables=24 next_transaction_show_create=0",
+              flush=True)
+
+    def test_mig01_restarted_connection_cannot_reuse_old_shape_attestation(self):
+        runtime, payload, cookies = self.open_recovery_fixture()
+        with work_db.work_transaction(runtime) as cursor:
+            previous = cursor.connection.thread_id()
+        with self.db.sql() as cursor:
+            cursor.execute("KILL CONNECTION %s", (previous,))
+            cursor.execute("ALTER TABLE service_records DROP INDEX review_queue")
+        before_gate, before = self.recovery_state()
+        http = self.assert_recovery_http_blocked(runtime, payload, cookies)
+        self.assertEqual(self.recovery_state(), (before_gate, before))
+        print("MIG01_SOCKET_REPLACEMENT=" + json.dumps({
+            "gate": before_gate, "http": http, "fingerprints": before,
+        }, default=str), flush=True)
+
+
+    def wait_recovery_lock(self, kind, name):
+        deadline = monotonic() + 3.5
+        while monotonic() < deadline:
+            rows = self.rows("""SELECT OBJECT_NAME AS object_name, LOCK_TYPE AS lock_type, LOCK_STATUS AS status
+                FROM performance_schema.metadata_locks
+                WHERE OBJECT_TYPE=%s AND OBJECT_NAME=%s AND LOCK_STATUS='PENDING'""", (kind, name))
+            if rows:
+                return rows
+            sleep(.03)
+        self.fail(f"No pending MySQL {kind} statement for {name}")
+
+    @contextmanager
+    def hold_recovery_metadata(self):
+        db = self.db
+        with pymysql.connect(host=work_db.HOST, port=db.port, database=self.operator.database,
+                             user="root", password=db.db_passwords["root"], ssl_ca=str(db.cert),
+                             ssl_verify_cert=True, ssl_verify_identity=True, autocommit=True,
+                             cursorclass=pymysql.cursors.DictCursor) as connection, connection.cursor() as cursor:
+            db._verify_owner(cursor)
+            cursor.execute("LOCK TABLES record_requests WRITE")
+            try:
+                yield
+            finally:
+                cursor.execute("UNLOCK TABLES")
+
+    def recovery_process(self, command, catalog=MIGRATIONS):
+        source = """
+from pathlib import Path
+import json
+import os
+import sys
+from app import work_db
+settings = work_db.WorkSettings.from_test_environ(migration=True)
+catalog = Path(sys.argv[2])
+if sys.argv[1] == "apply":
+    work_db.migration_maintenance(settings, directory=catalog)
+    state = work_db.migrate(settings, directory=catalog)
+else:
+    state = work_db.migration_verify(settings, directory=catalog)
+print(json.dumps({"pid": os.getpid(), "version": state.version, "gate": state.mode}))
+"""
+        return self.db.command([sys.executable, "-B", "-W", "error", "-c", source, command, str(catalog)], timeout=20)
+
+    def catalog_with_gate_fixture(self):
+        catalog = self.db.catalog_through(self._testMethodName + "-catalog", 4)
+        (catalog / "005_gate_fixture.sql").write_text(
+            "CREATE TABLE wp18_gate_fixture (id INT NOT NULL PRIMARY KEY) ENGINE=InnoDB;\n", encoding="utf-8")
+        (catalog / "005_gate_fixture.schema.json").write_text(json.dumps({
+            "before": {"wp18_gate_fixture": None},
+            "after": {"wp18_gate_fixture": """CREATE TABLE \x60wp18_gate_fixture\x60 (
+  \x60id\x60 int NOT NULL,
+  PRIMARY KEY (\x60id\x60)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci"""},
+        }), encoding="utf-8")
+        return catalog
+
+    def assert_serial_recovery(self, case, command, catalog, version):
+        runtime, payload, cookies = self.open_recovery_fixture()
+        _, fingerprints = self.recovery_state()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            with self.hold_recovery_metadata():
+                first = pool.submit(self.recovery_process, "verify")
+                table_wait = self.wait_recovery_lock("TABLE", "record_requests")
+                second = pool.submit(self.recovery_process, command, catalog)
+                lock_name = self.operator.database + "_phase11"
+                named_wait = self.wait_recovery_lock("USER LEVEL LOCK", lock_name)
+                self.assertFalse(first.done())
+                self.assertFalse(second.done())
+                self.assertEqual(self.rows("SELECT mode FROM phase1_migration_state"), [{"mode": "maintenance"}])
+                http = self.assert_recovery_http_blocked(runtime, payload, cookies)
+                self.assertIsNone(self.table_definition("wp18_gate_fixture"))
+            children = [first.result(timeout=14), second.result(timeout=14)]
+        for child in children:
+            self.assertEqual(child.returncode, 0, self.db.redact(child.stderr))
+        results = [json.loads(child.stdout) for child in children]
+        self.assertNotEqual(results[0]["pid"], results[1]["pid"])
+        self.assertEqual([(item["version"], item["gate"]) for item in results], [(4, "open"), (version, "open")])
+        gate, after = self.recovery_state()
+        compared = set(fingerprints) - ({"phase1_schema_versions", "phase1_migration_state"} if version != 4 else set())
+        self.assertEqual({table: after[table] for table in compared}, {table: fingerprints[table] for table in compared})
+        print("MIG01_CR_SERIAL=" + json.dumps({
+            "case": case, "child_results": results, "child_exit_codes": [child.returncode for child in children],
+            "table_wait": table_wait, "named_wait": named_wait, "during_gate": "maintenance",
+            "after_gate": gate, "http": http, "fingerprints_before": fingerprints, "fingerprints_after": after,
+        }, default=str), flush=True)
+
+    def test_mig01_cr01_two_independent_verification_processes(self):
+        self.assert_serial_recovery("CR-01", "verify", MIGRATIONS, 4)
+
+    def test_mig01_cr02_migration_process_waits_for_recovery(self):
+        catalog = self.catalog_with_gate_fixture()
+        self.assert_serial_recovery("CR-02", "apply", catalog, 5)
+        self.assertIsNotNone(self.table_definition("wp18_gate_fixture"))
+
+    def assert_connection_failure_keeps_gate(self, case, interrupt_statement):
+        runtime, payload, cookies = self.open_recovery_fixture()
+        before_gate, before = self.recovery_state()
+        execute = pymysql.cursors.DictCursor.execute
+        interrupted = []
+
+        def disconnect(cursor, statement, params=None):
+            result = execute(cursor, statement, params)
+            if statement.startswith(interrupt_statement):
+                interrupted.append(cursor.connection.thread_id())
+                with self.db.sql() as fixture:
+                    fixture.execute("KILL CONNECTION %s", (interrupted[-1],))
+            return result
+
+        with patch.object(pymysql.cursors.DictCursor, "execute", disconnect):
+            with self.assertRaisesRegex(DatabaseUnavailable, r"Migration database access failed \(MySQL (2013|2006)\)") as denied:
+                work_db.migration_verify(self.operator)
+        self.assertEqual(len(interrupted), 1)
+        gate, after = self.recovery_state()
+        self.assertEqual(gate["mode"], "maintenance")
+        self.assertGreater(gate["updated_at"], before_gate["updated_at"])
+        http = self.assert_recovery_http_blocked(runtime, payload, cookies)
+        self.assertEqual((after, self.recovery_state()), (before, (gate, before)))
+        self.assertEqual(work_db.migration_verify(self.operator).mode, "open")
+        print("MIG01_CR_CONNECTION=" + json.dumps({
+            "case": case, "error": str(denied.exception), "gate_before": before_gate, "gate_persisted": gate,
+            "http": http, "fingerprints_before": before, "fingerprints_after": after, "verified_retry": "open",
+        }, default=str), flush=True)
+
+    def test_mig01_cr03_connection_lost_during_physical_verification(self):
+        self.assert_connection_failure_keeps_gate("CR-03", "SHOW CREATE TABLE \x60roles\x60")
+
+    def test_mig01_cr04_connection_lost_after_update_before_open_commit(self):
+        self.assert_connection_failure_keeps_gate("CR-04", "UPDATE phase1_migration_state SET mode='open'")
+
+    def test_mig01_cr05_managed_ddl_refuses_open_gate_and_runtime_has_no_ddl(self):
+        runtime, _, _ = self.open_recovery_fixture()
+        catalog = self.catalog_with_gate_fixture()
+        before = self.recovery_state()
+        with self.assertRaisesRegex(MigrationError, "Enter maintenance"):
+            work_db.migrate(self.operator, directory=catalog)
+        self.assertIsNone(self.table_definition("wp18_gate_fixture"))
+        self.assertEqual(self.recovery_state(), before)
+        with work_db.connect(runtime) as connection, connection.cursor() as cursor:
+            work_db.check_scope(cursor, runtime)
+            cursor.execute("SHOW GRANTS")
+            runtime_grants = [next(iter(row.values())) for row in cursor.fetchall()]
+            with self.assertRaises(pymysql.MySQLError) as denied:
+                cursor.execute("CREATE TABLE wp18_ddl_denied (id INT) ENGINE=InnoDB")
+            self.assertEqual(denied.exception.args[0], 1142)
+        self.assertIsNone(self.table_definition("wp18_ddl_denied"))
+        with work_db.connect(self.operator) as connection, connection.cursor() as cursor:
+            work_db.check_scope(cursor, self.operator)
+            cursor.execute("SHOW GRANTS")
+            operator_grants = [next(iter(row.values())) for row in cursor.fetchall()]
+            with self.assertRaisesRegex(MigrationError, "does not hold the database lock"):
+                work_migrations.apply_migrations(connection, cursor, load_migrations(catalog))
+        self.assertEqual(self.recovery_state(), before)
+        print("MIG01_CR05_DDL=" + json.dumps({
+            "gate": before[0], "managed_ddl_rejected": True, "runtime_mysql_error": 1142,
+            "runtime_grants": runtime_grants, "operator_grants": operator_grants,
+        }, default=str), flush=True)
+
+    def test_mig01_verified_metadata_is_held_until_publication(self):
+        self.open_recovery_fixture()
+        verify = work_migrations._verify_applied_schema
+        reached, release = Event(), Event()
+        ids = []
+
+        def observe(cursor, migrations):
+            verify(cursor, migrations)
+            ids.append(cursor.connection.thread_id())
+            reached.set()
+            self.assertTrue(release.wait(8))
+
+        def harmless_ddl():
+            with work_db.connect(self.operator) as connection, connection.cursor() as cursor:
+                work_db.check_scope(cursor, self.operator)
+                cursor.execute("ALTER TABLE roles COMMENT = ''")
+
+        with patch.object(work_migrations, "_verify_applied_schema", side_effect=observe), ThreadPoolExecutor(max_workers=2) as pool:
+            verifying = pool.submit(work_db.migration_verify, self.operator)
+            try:
+                self.assertTrue(reached.wait(5))
+                locks = self.rows("""SELECT m.OBJECT_NAME AS name FROM performance_schema.metadata_locks m
+                    JOIN performance_schema.threads t ON t.THREAD_ID=m.OWNER_THREAD_ID
+                    WHERE t.PROCESSLIST_ID=%s AND m.OBJECT_SCHEMA=DATABASE() AND m.OBJECT_TYPE='TABLE'
+                    AND m.LOCK_STATUS='GRANTED' AND m.LOCK_DURATION='TRANSACTION'""", (ids[0],))
+                expected = set(work_migrations.CONTROL_SHAPES)
+                expected.update(table for migration in load_migrations() if migration.ddl for table in migration.after)
+                self.assertTrue(expected <= {row["name"] for row in locks})
+                ddl = pool.submit(harmless_ddl)
+                wait = self.wait_recovery_lock("TABLE", "roles")
+                self.assertFalse(ddl.done())
+                self.assertEqual(self.rows("SELECT mode FROM phase1_migration_state"), [{"mode": "maintenance"}])
+            finally:
+                release.set()
+            self.assertEqual(verifying.result(timeout=6).mode, "open")
+            ddl.result(timeout=6)
+        self.assertEqual(work_db.migration_verify(self.operator).mode, "open")
+        print("MIG01_RETAINED_MDL=" + json.dumps({
+            "verified_tables": sorted(expected), "pending_table_alter": wait, "verified_retry": "open",
+        }), flush=True)

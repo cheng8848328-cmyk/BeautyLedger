@@ -69,6 +69,8 @@ class PrivateMySQL:
     def __init__(self, temp, mysqld, openssl, node):
         self.temp, self.mysqld, self.openssl, self.node = temp, mysqld, openssl, node
         self.data = temp / "data"
+        self.restore_directory = temp / "restore-state"
+        self.restore_directory.mkdir()
         self.cert, self.key, self.init = (temp / name for name in ("server.pem", "key.pem", "init.sql"))
         self.pid_file = temp / "mysql.pid"
         self.port = reserve_port()
@@ -188,6 +190,7 @@ class PrivateMySQL:
             BL1_TEST_MIGRATION_PASSWORD=self.db_passwords[OPERATOR],
             BL1_TEST_ACCOUNT_PASSWORDS=json.dumps(self.account_passwords), BL1_TEST_PYTHON=sys.executable,
             BL1_TEST_WEB_CERT=str(self.cert), BL1_TEST_WEB_KEY=str(self.key),
+            BL1_RESTORE_DIRECTORY=str(self.restore_directory),
             BL1_MFA_KEY=self.mfa_key, BL1_MFA_KEY_ID="synthetic",
         )
 
@@ -231,6 +234,7 @@ class PrivateMySQL:
             cursor.execute("INSERT INTO phase1_scope VALUES (1,%s)", (self.marker,))
         operator = work_db.WorkSettings.from_test_environ(migration=True)
         operator.require_synthetic_test()
+        work_db.migration_restore_begin(operator)
         fresh = work_db.migration_status(operator, directory=directory)
         if fresh.version != 0 or fresh.history_exists or fresh.mode != "uninitialized":
             raise RuntimeError("The reset did not leave a new verified synthetic schema.")
@@ -277,6 +281,7 @@ class PrivateMySQL:
             for table, grants in grants_by_table.items():
                 cursor.execute(f"GRANT {grants} ON {DATABASE}.{table} TO '{RUNTIME}'@'localhost'")
             cursor.execute(f"GRANT UPDATE (enabled) ON {DATABASE}.users TO '{RUNTIME}'@'localhost'")
+        work_db.migration_verify(operator, directory=directory)
         if seed:
             work_seed.seed(operator, self.account_passwords)
 
@@ -678,6 +683,11 @@ class MfaMigrationTests(unittest.TestCase):
         self.assertEqual((final.version, final.mode, final.pending), (3, "open", ()))
         self.assertEqual(final.applied[:2], previous.applied)
         self.assertEqual(work_db.migrate(operator, directory=v3).applied, final.applied)
+        with patch("app.work_db.load_migrations", return_value=load_migrations(v3)):
+            unavailable = work_db.WorkSettings.from_test_environ()
+            with self.assertRaises(work_db.DatabaseUnavailable):
+                work_db.verify_work_database(unavailable)
+        self.assertEqual(work_db.migration_verify(operator, directory=v3).mode, "open")
         with self.db.sql() as cursor:
             cursor.execute("SELECT mfa_generation FROM staff_sessions")
             self.assertEqual(cursor.fetchall(), [{"mfa_generation": None}, {"mfa_generation": None}])
@@ -704,6 +714,26 @@ def run_suite(db, name, suite):
     print(f"{name}={result.testsRun} FAILURES={len(result.failures)} ERRORS={len(result.errors)} "
           f"SKIPS={len(result.skipped)}", flush=True)
     return result.wasSuccessful() and not result.skipped
+
+
+def run_recovery_suite(db, name):
+    if name == "recovery-safety":
+        from test_wp20_recovery import RecoverySafetyTests
+
+        test_case = RecoverySafetyTests
+        label = "WP20_RECOVERY_SAFETY"
+    else:
+        from test_wp22_executor import RestoreExecutorTests
+
+        test_case = RestoreExecutorTests
+        label = "WP22_RESTORE_EXECUTOR"
+
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(test_case)
+    if not suite.countTestCases():
+        raise RuntimeError(f"No tests discovered for {name}.")
+    for test in suite:
+        test.db = db
+    return run_suite(db, label, suite)
 
 
 def run(db, *, full_browser=True):
@@ -775,6 +805,8 @@ def main():
     parser.add_argument("--node", default="node")
     parser.add_argument("--browser-precheck-only", action="store_true",
                         help="Run the database suites with the browser safety precheck only.")
+    parser.add_argument("--recovery-suite", choices=("recovery-safety", "restore-executor"),
+                        help="Run one dedicated recovery suite on its own disposable MySQL instance.")
     args = parser.parse_args()
     load_migrations()  # Check the pinned 001 files before starting an instance.
     parent = Path(tempfile.gettempdir()).resolve(strict=True)
@@ -787,7 +819,10 @@ def main():
             db.start()
             environment = {name: value for name, value in os.environ.items() if not name.startswith("BL1_")}
             with patch.dict(os.environ, {**environment, **db.environment()}, clear=True):
-                ok = run(db, full_browser=not args.browser_precheck_only)
+                if args.recovery_suite:
+                    ok = run_recovery_suite(db, args.recovery_suite)
+                else:
+                    ok = run(db, full_browser=not args.browser_precheck_only)
         finally:
             db.close()
     finally:

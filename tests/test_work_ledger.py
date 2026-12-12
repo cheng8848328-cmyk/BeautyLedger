@@ -20,7 +20,7 @@ from app.work_auth import COOKIE
 from app.work_mfa_crypto import PERIOD, totp
 from app.work_mfa_policy import issue_owner_bootstrap
 from app.work_db import (
-    HOST, DatabaseUnavailable, TestDatabaseConfigurationError, WorkSettings, migrate,
+    HOST, DatabaseUnavailable, TestDatabaseConfigurationError, WorkSettings, close_work_connections, migrate,
     synthetic_test_transaction, verify_test_database,
 )
 from app.work_migrations import load_migrations
@@ -350,8 +350,10 @@ class WorkLedgerTests(WorkLedgerFixture):
         self.assertEqual((await fresh.get(BASE,params={"day":DAY})).status_code,200)
 
     async def test_connection_failure_is_sanitized(self):
-        with patch("app.work_db.connect",side_effect=pymysql.OperationalError(2003,"PRIVATE_SENTINEL")):
+        close_work_connections(self.settings)
+        with patch("app.work_db.connect", side_effect=pymysql.OperationalError(2003, "PRIVATE_SENTINEL")) as connect:
             response = await self.client().get("/api/health")
+        connect.assert_called_once_with(self.settings)
         self.assertEqual(response.status_code,503)
         self.assertEqual(response.json()["error"]["code"],"DATABASE_UNAVAILABLE")
         self.assertNotIn("PRIVATE_SENTINEL",response.text)
